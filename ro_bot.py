@@ -118,7 +118,7 @@ def _new_mss():
     return mss.MSS() if hasattr(mss, "MSS") else mss.mss()
 
 
-VERSION = "1.6.19"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
+VERSION = "1.6.20"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
 FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "bot_config.json")
@@ -248,7 +248,7 @@ def chest_variant(name):
 #  預設設定
 # =====================================================================
 DEFAULT_CONFIG = {
-    "config_version": 18,
+    "config_version": 19,
     "window_title": "",
     "dry_run": True,
     "debug_snapshots": True,
@@ -273,7 +273,7 @@ DEFAULT_CONFIG = {
         "avoid": [],
         "max_reroll": 0,
         "prefer_rarity": False,
-        "think_sec": [0.15, 0.4],
+        "think_sec": [0.08, 0.22],
     },
     "result": {
         "enabled": True,
@@ -355,7 +355,7 @@ DEFAULT_CONFIG = {
         "banish_rank": 0,            # 卡片排名在前 N 名之外 → 按「放逐」（0 = 不放逐）；技能放逐完才會做
         "prefer_rarity": True,
         "auto": False,               # true = 寶箱直接按遊戲的「自動寶箱」（預設不按，照優先順序選）
-        "think_sec": [0.2, 0.5],
+        "think_sec": [0.1, 0.25],
     },
     "move": {
         "enabled": True,
@@ -511,7 +511,12 @@ def migrate_config(cfg, ver=None):
     late = [n for n in (cfg["chest"].get("priority_late") or []) if n]
     if late:    # 後期排名缺的項目（新增的道具）接在最後面
         cfg["chest"]["priority_late"] = late + [n for n in cfg["chest"].get("priority", []) if n not in late]
-    cfg["config_version"] = 18
+    if ver < 19:    # 提高效率：選卡前「看一眼」的時間縮短（還是用預設值的才改，自己調過的不動）
+        if cfg["levelup"].get("think_sec") == [0.15, 0.4]:
+            cfg["levelup"]["think_sec"] = [0.08, 0.22]
+        if cfg["chest"].get("think_sec") == [0.2, 0.5]:
+            cfg["chest"]["think_sec"] = [0.1, 0.25]
+    cfg["config_version"] = 19
     return cfg
 
 
@@ -966,6 +971,17 @@ def ocr_threads(level=None):
     return t
 
 
+_ocr_n = {"n": 1}
+
+
+def ocr_threads_main(level=None):
+    """讀選單用的引擎：選單開著的時候遊戲是暫停的，CPU 空著 → 核心多的電腦可以多用一點，讀得比較快"""
+    n = ocr_threads(level)
+    if (level or PERF["level"]) == "eco":
+        return n
+    return max(n, min(5, (os.cpu_count() or 4) // 3))
+
+
 def apply_perf(level):
     """切換效能等級；掛機中也會馬上生效（辨識用的核心數下次按開始才換）"""
     level = level if level in PERF_LEVELS else "normal"
@@ -989,15 +1005,16 @@ def _limit_ocr_threads():
         import onnxruntime as ort
         import rapidocr_onnxruntime.utils as ru
         n = ocr_threads()
+        _ocr_n["n"] = n
 
         def _opts():
             o = ort.SessionOptions()
-            o.intra_op_num_threads = n
+            o.intra_op_num_threads = _ocr_n["n"]
             o.inter_op_num_threads = 1
             return o
         if hasattr(ru, "SessionOptions"):
             ru.SessionOptions = _opts
-            log(f"文字辨識每個引擎最多使用 {n} 個 CPU 核心")
+            log(f"文字辨識：背景用 {n} 個 CPU 核心、選單用 {ocr_threads_main()} 個")
     except Exception:
         pass
 
@@ -1023,6 +1040,7 @@ def get_ocr(name="main"):
         if name not in _engines:
             _limit_ocr_threads()
             from rapidocr_onnxruntime import RapidOCR
+            _ocr_n["n"] = ocr_threads_main() if name == "main" else ocr_threads()
             try:
                 eng = RapidOCR(det_model_path=None, det_limit_side_len=1600,
                                det_limit_type="max", use_angle_cls=False)
@@ -3020,8 +3038,19 @@ def park_mouse(rect):
     """把滑鼠移到畫面中間偏上的空地，不要停在下方技能欄上"""
     if CONTROL.get("dry"):
         return
-    x = rect[0] + rect[2] * random.uniform(0.55, 0.7)
-    y = rect[1] + rect[3] * random.uniform(0.3, 0.4)
+    try:
+        mx, my = IO.position()
+    except Exception:
+        mx, my = None, None
+    if mx is not None and rect[0] <= mx <= rect[0] + rect[2] and rect[1] <= my <= rect[1] + rect[3]:
+        if my < rect[1] + rect[3] * 0.74:
+            return                       # 本來就不在技能欄、道具欄附近 → 不用動（每次選單省 0.3～0.5 秒）
+        # 在下面那一排附近：往正上方移到空地就好，不用繞到畫面另一邊
+        x = min(rect[0] + rect[2] * 0.9, max(rect[0] + rect[2] * 0.1, mx + rect[2] * random.uniform(-0.04, 0.04)))
+        y = rect[1] + rect[3] * random.uniform(0.52, 0.62)
+    else:
+        x = rect[0] + rect[2] * random.uniform(0.55, 0.7)
+        y = rect[1] + rect[3] * random.uniform(0.3, 0.4)
     try:
         human_move(x, y, target_w=80)
     except Exception:
@@ -4249,13 +4278,18 @@ def town_step(frame, rect, cfg, inp, tst):
 
 def handle_menu(kind, sct, rect, cfg, inp, st):
     """處理一次選單；回傳 True = 有處理，False = 畫面上已經沒有選單"""
+    if kind == "auto" and not st.get("first", True) and st.get("kind_seen"):
+        kind = st["kind_seen"]          # 這一輪前面已經認出是哪一種選單（標題沒讀到時用得到）
     sec = cfg.get(kind, {})
     if st.get("first", True):
-        time.sleep(random.uniform(*sec.get("think_sec", [0.2, 0.5])))  # 第一張才「看一眼」
+        time.sleep(random.uniform(*sec.get("think_sec", [0.1, 0.25])))  # 第一張才「看一眼」
     frame = grab(sct, rect)
     st["frame"] = frame
     ox, oy = rect[0], rect[1]
+    t_ocr0 = time.time()
     items = ocr(frame, ox, oy, scale=cfg["menu_ocr_scale"])
+    menu_time_add("ocr", time.time() - t_ocr0)
+    menu_time_add("ocr_n", 1)
     now_kind = detect_menu(items)
     if now_kind is None:
         if any(_is_button(i) for i in items) and kind in ("levelup", "chest"):
@@ -4265,6 +4299,7 @@ def handle_menu(kind, sct, rect, cfg, inp, st):
     if not cfg.get(now_kind, {}).get("enabled", True):
         return False
     kind = now_kind
+    st["kind_seen"] = kind
     rel = [dict(i, x=i["x"] - ox, y=i["y"] - oy) for i in items]
 
     if kind == "expedition":
@@ -4289,6 +4324,7 @@ def handle_menu(kind, sct, rect, cfg, inp, st):
         if kind == "result" and not GAME.get("game_counted"):
             dump_end_ring(cfg, frame)
             report_game_end(cfg)
+            menu_time_report()
         log(f"{label} → 按「{sec['button']}」")
         inp.click_item(btn)
         GAME["phase"] = "town"
@@ -4319,9 +4355,14 @@ def handle_menu(kind, sct, rect, cfg, inp, st):
             log(f"寶箱選單 → 按「自動寶箱」（點擊 {pos[0]},{pos[1]}）")
             return True
     cards = find_cards(items, rect[3], frame, ox, oy)
-    if len(cards) < 3 and cfg["menu_ocr_scale"] < 1.5:
-        # 三張卡沒讀齊 → 放大再讀一次，取讀到比較多張的結果
+    want_ = max(1, 3 - int(st.get("card_banishes", 0) or 0) - int(st.get("banished", 0) or 0)) \
+        if kind == "chest" else 3          # 寶箱放逐掉一張以後本來就少一張
+    if len(cards) < want_ and cfg["menu_ocr_scale"] < 1.5:
+        # 卡片沒讀齊 → 放大再讀一次，取讀到比較多張的結果
+        t_ocr0 = time.time()
         items2 = ocr(frame, ox, oy, scale=1.5)
+        menu_time_add("ocr", time.time() - t_ocr0)
+        menu_time_add("ocr_n", 1)
         cards2 = find_cards(items2, rect[3], frame, ox, oy)
         if len(cards2) > len(cards):
             items, cards = items2, cards2
@@ -5378,11 +5419,72 @@ def menu_gone(sct, rect, twice=False):
         return False
 
 
+def wait_menu_close(sct, rect, base):
+    """選完以後最多等 base 秒。中途看到遊戲畫面恢復了（連續兩張）→ 選單已經關了，回傳 True；
+    等完還是暗的（下一張卡、重抽出來的新卡）→ 回傳 False，接著讀下一張"""
+    t0 = time.time()
+    time.sleep(min(0.12, base))
+    hit = 0
+    while time.time() - t0 < base:
+        if menu_gone(sct, rect):
+            hit += 1
+            if hit >= 2:
+                return True
+        else:
+            hit = 0
+        time.sleep(0.06)
+    return False
+
+
+MENU_T = {}      # 這一局花在選單上的時間（結束時寫一行統計，看時間都花在哪）
+
+
+def menu_time_add(key, sec):
+    MENU_T[key] = MENU_T.get(key, 0.0) + sec
+
+
+def menu_time_report():
+    """一局結束：選單總共花了多久、讀了幾次畫面"""
+    n = int(MENU_T.get("n", 0))
+    if n:
+        tot = MENU_T.get("total", 0.0)
+        log(f"選單統計：這局處理了 {n} 次選單，共 {int(tot) // 60}:{int(tot) % 60:02d}"
+            f"（平均每次 {tot / n:.1f} 秒；讀畫面 {int(MENU_T.get('ocr_n', 0))} 次共 {MENU_T.get('ocr', 0.0):.0f} 秒）")
+    MENU_T.clear()
+
+
+def menu_dark(frame, now):
+    """戰鬥中整個畫面變暗（上方的計時器不再是白底）= 選單跳出來了。連續 3 張、超過 0.15 秒才算，
+    每次變暗只回報一次（不是選單的話就等背景辨識照舊處理）"""
+    if hud_live(frame):
+        GAME["dark_n"], GAME["dark_done"] = 0, False
+        return False
+    n = GAME.get("dark_n", 0) + 1
+    GAME["dark_n"] = n
+    if n == 1:
+        GAME["dark_t0"] = now
+    if n >= 3 and now - GAME.get("dark_t0", now) >= 0.15 and not GAME.get("dark_done"):
+        GAME["dark_done"] = True
+        return True
+    return False
+
+
 def process_menus(kind, sct, rect, cfg, inp, st, dry):
     """連續處理選單，直到畫面上沒有選單為止（累積多次升級時一路選完）"""
+    t_menu0 = time.time()
+    try:
+        _process_menus(kind, sct, rect, cfg, inp, st, dry)
+    finally:
+        if GAME.get("phase") == "battle" or MENU_T:
+            menu_time_add("n", 1)
+            menu_time_add("total", time.time() - t_menu0)
+
+
+def _process_menus(kind, sct, rect, cfg, inp, st, dry):
     MOVER.set(None, False)
-    time.sleep(0.1)
+    time.sleep(0.05)
     st["first"] = True
+    st["kind_seen"] = None
     st["sct"], st["rect"] = sct, rect
     misses = 0
     for _ in range(3 if dry else 40):
@@ -5403,9 +5505,8 @@ def process_menus(kind, sct, rect, cfg, inp, st, dry):
         if st.get("acted") and not dry:
             # 選完後等一下就讀下一張；是不是新的一組卡，由內容（Lv、卡片名稱）判斷，
             # 不比對像素（卡片的光暈、流光動畫會讓像素一直變）
-            time.sleep(0.45 if ACTION.get("kind") == "click" else 0.3)
-            # 頭目在場：選單一關就走，連「再讀一次確認」的時間都省下來（要連續兩張畫面都是亮的才算）
-            if GAME.get("mvp_logged") and menu_gone(sct, rect, twice=True):
+            # 邊等邊看：遊戲畫面一恢復就走（不用再讀一次畫面確認）；還是暗的就照舊讀下一張
+            if wait_menu_close(sct, rect, 0.45 if ACTION.get("kind") == "click" else 0.3):
                 break
     st.update(rerolls=0, banished=0, first=True, card_rerolls=0, card_banishes=0, chest_last=None)
 
@@ -5877,6 +5978,7 @@ def run(cfg):
                     last_coord, coord_same_since = None, now
                     bumps = 0
                     battle_t0 = now
+                    MENU_T.clear()
                     GAME.update(bell_ep=None, bells_done=[], bell_count=0, min_marks=[], slow_logged=False,
                                 mvp_logged=False, last_hp=None,
                                 kite_why=None, boss_hp0=None, boss_seen=[], hp_hist=[], hp_drop_until=0,
@@ -5994,6 +6096,13 @@ def run(cfg):
                 frame = grab(sct, rect)
                 H, W = frame.shape[:2]
                 ox, oy = rect[0], rect[1]
+                # 選單一跳出來整個畫面會變暗 → 不用等背景辨識讀到標題（平均慢 0.3 秒左右），馬上去處理
+                if not dry and now - battle_t0 > 3 and menu_dark(frame, now):
+                    process_menus("auto", sct, rect, cfg, inp, menu_st, dry)
+                    if GAME.get("phase") == "battle":
+                        park_mouse(rect)
+                    menu_done_t = time.time()
+                    continue
                 # 視野拉大（滑鼠滾輪往上）
                 if zoom_at and now >= zoom_at:
                     zoom_at = 0
