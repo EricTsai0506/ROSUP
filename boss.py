@@ -125,6 +125,8 @@ class BossDodge:
         self.active_since = None
         # 頭目貼身單挑時（例如哥布靈王離開王座衝過來）：預警離角色很近就先閃、閃的時候多留一點距離
         self.sens = False
+        # 走不通的方向（被樹、岩石、斷崖擋住）：[(方向, 到什麼時候為止)]
+        self.blocked = []
 
     def _new_red(self, frame, now, world, lc=None):
         """跟前幾秒「同一塊地面」比較，新變紅的地方（紅色預警剛畫出來）。
@@ -353,6 +355,10 @@ class BossDodge:
         stuck = len(st["pos"]) >= 4 and now - st["pos"][0][0] > 1.0 and \
             math.hypot(world[0] - st["pos"][0][1][0], world[1] - st["pos"][0][1][1]) < 12
         kd = st["dir"]
+        if kd is not None and now < st.get("hold", 0):
+            return kd                                 # 剛從卡住的地方退出來：這一小段不改方向
+        if stuck and kd is not None:
+            self.block_dir(kd, now, 4.0)
         need = kd is None or now >= st["next"] or stuck or self._ahead_bad(kd, lc, now) > 0.15 \
             or (free is not None and free(kd) < 0.45) or self.crowd_dir(kd) > 0.35
         aw = 0.0
@@ -361,6 +367,8 @@ class BossDodge:
             # 已經靠近牆了還在往牆那邊走 → 馬上換方向
             if kd is not None and arena[1] >= 0.7 and kd[0] * arena[0][0] + kd[1] * arena[0][1] < -0.2:
                 need = True
+        if kd is not None and self.blocked_dir(kd, now):
+            need = True
         if not need:
             return kd
         best = None
@@ -373,6 +381,8 @@ class BossDodge:
                 sc += 2.0 * free(v)
             sc -= 3.0 * self._ahead_bad(v, lc, now)
             sc -= 2.5 * self.crowd_dir(v)          # 怪物多的那一側不要去
+            if self.blocked_dir(v, now):             # 剛剛卡住的方向：樹、岩石那一側沒有怪，看起來最「空曠」，
+                sc -= 5.0                            # 不擋掉的話會一直往同一個地方撞（頭目就在旁邊打）
             if aw > 0:                               # 圍牆場地：越靠牆越要往中央
                 sc += ARENA_PULL * aw * (v[0] * arena[0][0] + v[1] * arena[0][1])
             if base is not None:
@@ -387,6 +397,30 @@ class BossDodge:
         if stuck:
             st["pos"] = []
         return st["dir"]
+
+    def block_dir(self, v, now, sec=6.0, wide=False):
+        """剛剛往 v 這個方向走，結果卡住沒動 → 接下來幾秒不要再選這個方向附近
+        （左右 50 度；wide = 同一個地方又卡住了，放寬到左右 80 度）"""
+        if v is None:
+            return
+        m = math.hypot(v[0], v[1])
+        if m < 1e-6:
+            return
+        self.blocked = [b for b in self.blocked if b[1] > now][-7:]
+        self.blocked.append(((v[0] / m, v[1] / m), now + sec, 0.17 if wide else 0.64))
+
+    def retreat(self, v, now, sec=1.2):
+        """卡住了：先照 v（通常是剛剛那個方向的反方向，也就是來的路）走一小段，離開卡住的地方再說"""
+        if v is None or math.hypot(v[0], v[1]) < 1e-6:
+            return
+        m = math.hypot(v[0], v[1])
+        st = self.__dict__.setdefault("_k", {"dir": None, "next": 0, "pos": []})
+        st["dir"], st["next"], st["pos"] = (v[0] / m, v[1] / m), now + sec, []
+        st["hold"] = now + sec
+
+    def blocked_dir(self, v, now):
+        """v 這個方向是不是剛剛才卡住過（左右 50 度以內都算）"""
+        return any(u > now and v[0] * b[0] + v[1] * b[1] > c for b, u, c in self.blocked)
 
     def reset_kite(self):
         self.__dict__.pop("_k", None)

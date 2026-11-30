@@ -118,7 +118,7 @@ def _new_mss():
     return mss.MSS() if hasattr(mss, "MSS") else mss.mss()
 
 
-VERSION = "1.6.18"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
+VERSION = "1.6.19"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
 FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "bot_config.json")
@@ -2489,6 +2489,69 @@ def same_boss_back(name, now):
         return False
     a, b = _rep.boss_name(bl[-1].get("name")), _rep.boss_name(name)
     return a == _rep.NO_NAME or b == _rep.NO_NAME or a == b
+
+
+BOSS_TIMES_PATH = os.path.join(BASE_DIR, "minimap", "boss_times.json")    # 放在更新時會保留的資料夾裡
+STAGE_BOSS = {"data": None}
+
+
+def _boss_times_load():
+    if STAGE_BOSS["data"] is None:
+        try:
+            with open(BOSS_TIMES_PATH, encoding="utf-8") as f:
+                d = json.load(f)
+            STAGE_BOSS["data"] = d if isinstance(d, dict) else {}
+        except Exception:
+            STAGE_BOSS["data"] = {}
+    return STAGE_BOSS["data"]
+
+
+def boss_time_seen(stage, timer):
+    """記下這一關的頭目是計時幾秒出現的（每一關都不一樣：節慶 2:30、5:30…，哥布靈營地 3:00、6:30…）。
+    同一個時間（差 10 秒內）看到兩次以上，之後就用它來「提前準備」"""
+    if not stage or timer < 20:              # 一開場就在的頭目（哥布靈王座）不用記
+        return
+    d = _boss_times_load()
+    lst = d.setdefault(stage, [])
+    hit = next((e for e in lst if abs(e[0] - timer) <= 10), None)
+    if hit is not None:
+        hit[0] = round((hit[0] * hit[1] + timer) / (hit[1] + 1.0), 1)
+        hit[1] = min(hit[1] + 1, 50)
+    else:
+        lst.append([float(timer), 1])
+        if len(lst) > 14:                    # 只出現過一次的多半是讀錯的 → 太多就丟掉最舊的
+            lst.remove(next(e for e in lst if e[1] == min(x[1] for x in lst)))
+    try:
+        os.makedirs(os.path.dirname(BOSS_TIMES_PATH), exist_ok=True)
+        tmp = BOSS_TIMES_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, BOSS_TIMES_PATH)
+    except Exception:
+        pass
+
+
+def stage_boss_times(stage, mcfg):
+    """這一關頭目出現的時間（秒）。自己記過的優先；還沒記到就用設定裡的（節慶主持人的時間）"""
+    got = sorted(int(round(e[0])) for e in _boss_times_load().get(stage or "", []) if e[1] >= 2)
+    base = list(mcfg.get("boss_times", []))
+    if stage == "節慶主持人":                  # 設定裡的本來就是節慶的時間：兩邊合起來用（差 15 秒內算同一個）
+        return sorted(got + [t for t in base if all(abs(t - g) > 15 for g in got)])
+    return got or base
+
+
+def pinned_check(now, coord, coord_t):
+    """閃避／繞圈的時候是不是卡住了：一直在移動，座標卻 2 秒以上沒變（被樹、岩石、斷崖擋住）"""
+    if now - GAME.get("pin_chk_t", 0) > 1.0 or not coord or now - coord_t > 3.0:
+        GAME["pin_c"], GAME["pin_t"] = coord, now       # 中間停過（選單）、或座標沒在更新 → 重新計時
+    GAME["pin_chk_t"] = now
+    if coord != GAME.get("pin_c"):
+        GAME["pin_c"], GAME["pin_t"] = coord, now
+        return False
+    if coord and now - GAME.get("pin_t", now) >= 2.0:
+        GAME["pin_t"] = now
+        return True
+    return False
 
 
 def duel_soon(timer, stage, mcfg):
@@ -6019,6 +6082,10 @@ def run(cfg):
                         GAME["mvp_first_t"] = now
                         GAME["boss_end_log"] = None
                         GAME.setdefault("boss_seen", []).append(t_)
+                        try:
+                            boss_time_seen(GAME.get("stage_key"), t_)
+                        except Exception:
+                            pass
                         report_boss_start(nm_, t_, hp_)
                         log(f"頭目 {nm_} 出現（計時 {t_ // 60}:{t_ % 60:02d}"
                             + (f"，HP {hp_[0]}/{hp_[1]}" if hp_ else "") + "）"
@@ -6061,11 +6128,12 @@ def run(cfg):
                 bst["prev"], bst["prev_t"] = frame, now
                 wx, wy = bst["world"]
                 mm_ok = False
+                # 用「刷哪一關」的設定來分關卡（讀小地圖標題的名字不一定讀得到）
+                tcf_ = cfg["town"]
+                mkey = tcf_.get("stage") if town_mode(tcf_) == "expedition" and tcf_.get("stage") \
+                    else "節慶主持人"
+                GAME["stage_key"] = mkey
                 if mmap:
-                    # 地圖用「刷哪一關」的設定來分（讀小地圖標題的名字不一定讀得到）
-                    tcf_ = cfg["town"]
-                    mkey = tcf_.get("stage") if town_mode(tcf_) == "expedition" and tcf_.get("stage") \
-                        else "節慶主持人"
                     as_ = mcfg.get("arena_stages") or []
                     mmap.arena_on = "*" in as_ or mkey in as_
                     mmap.update(frame, now, bst["world"], mkey)
@@ -6108,19 +6176,36 @@ def run(cfg):
                     # 平常也看一下周圍怪物多不多（每 0.15 秒一次）
                     GAME["crowd_next"] = now + 0.15
                     dodger.update(frame, now, bst["world"], lc)
+                if dodger is not None and (dodge_on or GAME.get("kite_why")) and not dry:
+                    # 閃避、繞圈時被樹／岩石／斷崖擋住（座標沒變）→ 記住這個方向走不通，換別的方向
+                    # （擋住的那一側沒有怪，看起來最空曠，不記住的話會一直往同一個地方撞，頭目就站在旁邊打）
+                    if pinned_check(now, res.get("coord"), res.get("coord_t", 0)):
+                        md_ = GAME.get("move_dir")
+                        again_ = now - GAME.get("pin_last", 0) < 12        # 剛退出來又卡住 → 這一帶擋得很廣
+                        GAME["pin_last"] = now
+                        dodger.block_dir(md_, now, 10.0, wide=again_)
+                        if md_ is not None:
+                            dodger.retreat((-md_[0], -md_[1]), now, 1.8 if again_ else 1.2)   # 先往來的方向退出去
+                        if mm_ok and md_ is not None:
+                            mmap.mark_block(md_, now)
+                        GAME["pinned_n"] = GAME.get("pinned_n", 0) + 1
+                        if now >= GAME.get("pin_log_next", 0):
+                            GAME["pin_log_next"] = now + 8
+                            log(f"閃避／繞圈時卡住了（座標 {res.get('coord')} 沒變）→ 這個方向走不通，換別的方向")
                 if dodge_on:
                     dodger.update(frame, now, bst["world"], lc)
-                    wall_ok = None
+                    wall_ok = lambda v, dist_: not dodger.blocked_dir(v, now)
                     if mm_ok:
-                        wall_ok = lambda v, dist_: mmap.free_dist(v, min(_mmod.LOOK, dist_ / (
-                            mmap.scale or _mmod.DEFAULT_SCALE) + 1)) >= min(_mmod.LOOK, dist_ / (
-                            mmap.scale or _mmod.DEFAULT_SCALE)) - 0.01
+                        wall_ok = lambda v, dist_: not dodger.blocked_dir(v, now) and mmap.free_dist(
+                            v, min(_mmod.LOOK, dist_ / (mmap.scale or _mmod.DEFAULT_SCALE) + 1)) >= min(
+                            _mmod.LOOK, dist_ / (mmap.scale or _mmod.DEFAULT_SCALE)) - 0.01
                     ar_ = mmap.arena_state() if mm_ok else None
                     # 圍牆場地裡靠近牆的時候：同樣距離的安全點，選往場地中央的那個
                     esc_ = dodger.escape(lc, now, wall_ok=wall_ok,
                                          prefer=ar_[0] if ar_ is not None and ar_[1] >= 0.6 else d)
                     if esc_ is not None:
                         d = esc_[0]
+                        GAME["move_dir"] = d
                         if dodger.stats["dodge"] == 1 or now >= GAME.get("dodge_log_next", 0):
                             GAME["dodge_log_next"] = now + 10
                             log(f"踩到頭目的紅色預警範圍 → 往安全的地方躲（約 {esc_[1]} 像素）")
@@ -6153,7 +6238,7 @@ def run(cfg):
                         kite_why = "頭目在場、在掉血"
                     elif not mvp_on and any(t_ - prep_ <= mt_ < t_ + 5 and
                                             not any(t_ - prep_ <= b_ < t_ + 60 for b_ in GAME.get("boss_seen", []))
-                                            for t_ in mcfg.get("boss_times", [])):
+                                            for t_ in stage_boss_times(mkey, mcfg)):
                         kite_why = "頭目快出現了"
                     elif mcfg.get("crowd_kite", True) and now - res.get("swarm_t", 0) < 20 and (
                             GAME.get("kite_why") == "一大群怪物包圍" or not hp_ or not hp_[1]
@@ -6193,6 +6278,7 @@ def run(cfg):
                                       arena=(ar_[0], ar_[1]) if ar_ is not None else None)
                     if kd_ is not None:
                         d = arena_kite_dir(d, kd_, ar_, mmap.steer if ar_ is not None else None)
+                        GAME["move_dir"] = d
                         if ar_ is not None and not GAME.get("arena_logged"):
                             GAME["arena_logged"] = True
                             log("圍牆場地走位：在場地中間繞圈，靠近牆就往中央拉回來（不會再被擠到牆角）")
