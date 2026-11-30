@@ -108,6 +108,9 @@ def _redness(frame):
 GLOW_R = 34           # 燈籠光暈半徑（縮小後格數）
 NEW_RED = 18          # 跟 0.4~3 秒前同一塊地面比，偏紅多這麼多 → 新出現的紅色預警
 HIST_SEC = 3.0
+ARENA_IN, ARENA_EDGE = 0.35, 0.8   # 圍牆場地：離中央超過 35% 開始往回拉，80% 以上全力往回
+ARENA_PULL = 2.8
+GRASS_RED = 35        # 草地上的紅色預警（偏橘）：要比原本的地面紅這麼多
 
 
 class BossDodge:
@@ -160,6 +163,10 @@ class BossDodge:
         if valid.any():
             diff = diff - int(np.median(diff[valid]))
         m = (diff >= NEW_RED) & hue_ok & (sat >= 35) & valid
+        # 紅色預警畫在草地上會偏成橘紅（色相 8~18，例如「哥布靈王座」整片斜的紅色長條）：
+        # 上面的條件只抓得到一小半。草地上的要更紅（差 35 以上）、夠飽和、又不是很亮的火光才算
+        v = hsv[:, :, 2]
+        m |= (diff >= GRASS_RED) & (h >= 8) & (h <= 18) & (sat >= 90) & (v >= 110) & (v <= 225) & valid
         if pcore is not None:
             pcore = cv2.dilate(pcore, np.ones((3, 3), np.uint8))
         cen = (lc[0] / DS, lc[1] / DS) if lc is not None else (W / 2, H / 2)
@@ -303,9 +310,11 @@ class BossDodge:
         return max(_disk_hit(self.mask, cx + v[0] * s_ / DS, cy + v[1] * s_ / DS, r)
                    for s_ in (ahead * 0.4, ahead * 0.7, ahead))
 
-    def kite(self, lc, now, cur, world, free=None):
+    def kite(self, lc, now, cur, world, free=None, arena=None):
         """頭目戰走位：一直移動（站著不動最容易被打中），往空曠的地方繞圈；
-        前面快撞牆、會踩進預警、或卡住了就換方向。free(v) → 0~1，小地圖上那個方向有多空曠"""
+        前面快撞牆、會踩進預警、或卡住了就換方向。free(v) → 0~1，小地圖上那個方向有多空曠。
+        arena = (往場地中央的方向, 離中央多遠 0~1)：在圍牆場地裡越靠近牆越要往中央走
+        （怪都在場地裡面，光看「哪邊怪少」會一路被擠到牆邊、角落，然後被圍死）"""
         st = self.__dict__.setdefault("_k", {"dir": None, "next": 0, "pos": []})
         st["pos"].append((now, world))
         st["pos"] = [p for p in st["pos"] if now - p[0] <= 1.3]
@@ -314,6 +323,12 @@ class BossDodge:
         kd = st["dir"]
         need = kd is None or now >= st["next"] or stuck or self._ahead_bad(kd, lc, now) > 0.15 \
             or (free is not None and free(kd) < 0.45) or self.crowd_dir(kd) > 0.35
+        aw = 0.0
+        if arena is not None:
+            aw = min(1.0, max(0.0, (arena[1] - ARENA_IN) / (ARENA_EDGE - ARENA_IN)))
+            # 已經靠近牆了還在往牆那邊走 → 馬上換方向
+            if kd is not None and arena[1] >= 0.7 and kd[0] * arena[0][0] + kd[1] * arena[0][1] < -0.2:
+                need = True
         if not need:
             return kd
         best = None
@@ -326,6 +341,8 @@ class BossDodge:
                 sc += 2.0 * free(v)
             sc -= 3.0 * self._ahead_bad(v, lc, now)
             sc -= 2.5 * self.crowd_dir(v)          # 怪物多的那一側不要去
+            if aw > 0:                               # 圍牆場地：越靠牆越要往中央
+                sc += ARENA_PULL * aw * (v[0] * arena[0][0] + v[1] * arena[0][1])
             if base is not None:
                 dot = v[0] * base[0] + v[1] * base[1]
                 # 繞圈：偏好轉 60~120 度的方向；卡住了就偏好往回走

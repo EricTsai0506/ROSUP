@@ -118,7 +118,7 @@ def _new_mss():
     return mss.MSS() if hasattr(mss, "MSS") else mss.mss()
 
 
-VERSION = "1.6.15"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
+VERSION = "1.6.16"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
 FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "bot_config.json")
@@ -392,6 +392,8 @@ DEFAULT_CONFIG = {
         "crowd_level": 0.55,         # 周圍「在動的東西」比例超過這個（而且掉血中）就當成被圍住
         "swarm_kite_hp": 0.9,        # 出現「一大群怪物包圍」時，HP 低於這個比例才繞圈躲（1 = 每次都躲）
         "end_capture": 5,            # 一局提早結束（還沒到 13:50 就結束，多半是角色倒下）→ 存最後 20 秒截圖，每次啟動存幾場
+        "arena_stages": ["哥布靈王座"],   # 整場都在圍牆裡面打的關卡：認出圍牆，不往牆邊、角落擠（"*" = 每一關都試著找圍牆）
+        "boss_resume_hp": 0.97,      # 頭目一直在場的關卡（打超過 90 秒）：HP 回到這個比例以上就回去撿東西，再掉血再躲
     },
     "browser": {
         "mode": "cdp",
@@ -2474,6 +2476,29 @@ def report_hp(hp):
         b["min_pct"] = pct if b.get("min_pct") is None else min(b["min_pct"], pct)
 
 
+BOSS_BACK_SEC = 20      # 頭目血條消失不到這麼久又出現 → 當成同一隻（不是新的頭目）
+
+
+def same_boss_back(name, now):
+    """頭目血條剛消失又出現：是不是同一隻？（名字讀得到而且明顯不同才算新的）"""
+    import report as _rep
+    bl = GAME.get("boss_log")
+    if not bl or now - GAME.get("boss_end_t", 0) >= BOSS_BACK_SEC:
+        return False
+    a, b = _rep.boss_name(bl[-1].get("name")), _rep.boss_name(name)
+    return a == _rep.NO_NAME or b == _rep.NO_NAME or a == b
+
+
+def kite_release(now, hp, mcfg):
+    """頭目整場都在的關卡（頭目已經在場超過 90 秒）：繞圈躲到 HP 回滿了 → 可以回去撿東西（再掉血會再躲）。
+    一般一分鐘左右就打完的頭目不適用（照舊躲到頭目打完）"""
+    r = mcfg.get("boss_resume_hp", 0.97)
+    if not r or not hp or not hp[1]:
+        return False
+    return now - GAME.get("mvp_first_t", now) > 90 and now - GAME.get("kite_t0", now) >= 12 \
+        and hp[0] >= hp[1] * r
+
+
 def report_boss_start(name, t, hp):
     pct = hp[0] / hp[1] if hp and hp[1] else None
     b = {"name": name or "", "t": t, "pct0": pct, "min_pct": pct}
@@ -3354,6 +3379,23 @@ def plan_path(frame, goal, cell=8, start=None, blocked=(), clearance=7, obstacle
                     came[(nx, ny)] = cur
                     heapq.heappush(openq, (ng + math.hypot(gx - nx, gy - ny), (nx, ny)))
     return None
+
+
+def arena_kite_dir(d, kd, ar, steer=None):
+    """繞圈走位最後要走的方向。d = 上一步的方向、kd = 這一步想走的方向、
+    ar = 圍牆場地的狀態（往中央的方向, 離中央多遠 0~1, 離牆幾格），不在圍牆場地就是 None"""
+    nd = blend(d, kd, 0.6)
+    if ar is not None:
+        if ar[1] >= 0.85:           # 已經貼到牆邊：不要慢慢轉，直接往中央走
+            nd = blend(kd, ar[0], 0.5)
+        if steer is not None:
+            nd = steer(nd) or nd    # 前面是牆就先轉彎
+    return nd
+
+
+def shift_limit(dt):
+    """兩張畫面隔 dt 秒，鏡頭最多可能移動幾個像素（角色跑得再快也有限）"""
+    return 40 + 900 * min(max(dt, 0.0), 1.0)
 
 
 def cam_shift(a, b):
@@ -5687,7 +5729,8 @@ def run(cfg):
                                 mvp_logged=False, last_hp=None,
                                 kite_why=None, boss_hp0=None, boss_seen=[], hp_hist=[], hp_drop_until=0,
                                 crowd_until=0, battle_t0=now, boss_log=[], boss_cur=None, hp_min_pct=None,
-                                kite_hist=[], char_lv=None)
+                                kite_hist=[], char_lv=None, boss_end_t=0, boss_end_log=None,
+                                mvp_first_t=0, bar_t=0, bar_hit_t=0, arena_logged=False)
                     GAME.pop("crowd_since", None)
                     if dodger:
                         dodger.stats['dodge'] = 0
@@ -5846,6 +5889,10 @@ def run(cfg):
                 ring_push(frame, now)
                 if dodger is not None and now >= GAME.get("bar_next", 0):
                     GAME["bar_next"] = now + 0.5
+                    # 升級、選神祇的選單開著的時候沒在看血條 → 不能因為這樣就當成頭目不見了又重新出現
+                    if now - GAME.get("bar_chk_t", now) > 2.0 and GAME.get("mvp_logged"):
+                        GAME["bar_t"] = max(GAME.get("bar_t", 0), now - 3.0)
+                    GAME["bar_chk_t"] = now
                     try:
                         if _boss.boss_bar(frame):
                             # 連續兩次（隔 0.5 秒）都看到才算頭目出現；已經在場就直接延續
@@ -5872,19 +5919,29 @@ def run(cfg):
                     GAME["boss_wall_t"] = now
                     # 名字要是最近讀到的（不然會拿到上一隻頭目、甚至上一局的名字）
                     nm_ = (res.get("mvp_name") or "") if now - res.get("mvp_name_t", 0) < 10 else ""
-                    t_ = GAME.get("max_timer", 0)
-                    hp_ = GAME.get("last_hp")
-                    GAME["boss_hp0"] = hp_
-                    GAME.setdefault("boss_seen", []).append(t_)
-                    report_boss_start(nm_, t_, hp_)
-                    log(f"頭目 {nm_} 出現（計時 {t_ // 60}:{t_ % 60:02d}"
-                        + (f"，HP {hp_[0]}/{hp_[1]}" if hp_ else "") + "）"
-                        + ("→ 開始閃避地上的紅色預警範圍" if dodger else ""))
+                    if same_boss_back(nm_, now):
+                        # 血條只是被特效、選單擋住一下又出現（整場都有頭目的關卡常這樣）→ 還是同一隻，不重新算
+                        GAME["boss_cur"] = GAME["boss_log"][-1]
+                        GAME["boss_end_log"] = None
+                    else:
+                        t_ = GAME.get("max_timer", 0)
+                        hp_ = GAME.get("last_hp")
+                        GAME["boss_hp0"] = hp_
+                        GAME["mvp_first_t"] = now
+                        GAME["boss_end_log"] = None
+                        GAME.setdefault("boss_seen", []).append(t_)
+                        report_boss_start(nm_, t_, hp_)
+                        log(f"頭目 {nm_} 出現（計時 {t_ // 60}:{t_ % 60:02d}"
+                            + (f"，HP {hp_[0]}/{hp_[1]}" if hp_ else "") + "）"
+                            + ("→ 開始閃避地上的紅色預警範圍" if dodger else ""))
                 elif not mvp_on and GAME.get("mvp_logged"):
-                    # 頭目打完（血條消失）→ 記一下這場頭目戰掉了多少血，下一隻頭目再重新記
+                    # 頭目血條消失 → 先記著，過 20 秒都沒再出現才算打完（下一隻頭目再重新記）
                     GAME["mvp_logged"] = False
                     GAME["boss_cur"], GAME["boss_end_t"] = None, now
-                    h0, h1 = GAME.get("boss_hp0"), GAME.get("last_hp")
+                    GAME["boss_end_log"] = (GAME.get("boss_hp0"), GAME.get("last_hp"))
+                if GAME.get("boss_end_log") and not mvp_on and now - GAME.get("boss_end_t", 0) >= BOSS_BACK_SEC:
+                    h0, h1 = GAME["boss_end_log"]
+                    GAME["boss_end_log"] = None
                     if h1:
                         log(f"頭目戰結束：HP {h1[0]}/{h1[1]}"
                             + (f"（頭目出現時 {h0[0]}/{h0[1]}）" if h0 else ""))
@@ -5906,10 +5963,13 @@ def run(cfg):
                 moved = None
                 if bst.get("prev") is not None and bst["prev"].shape == frame.shape:
                     sdx, sdy, sresp = cam_shift(bst["prev"], frame)
-                    if sresp > 0.05 and abs(sdx) < W * 0.3 and abs(sdy) < H * 0.3:
+                    # 一張畫面的時間走不了多遠：算出來一下子移動很多的是比對錯了
+                    # （圍牆上每隔一段就有一樣的雕像，會比到隔壁那一個去）→ 不算
+                    lim_ = shift_limit(now - bst.get("prev_t", now))
+                    if sresp > 0.05 and abs(sdx) < min(W * 0.3, lim_) and abs(sdy) < min(H * 0.3, lim_):
                         moved = math.hypot(sdx, sdy)
                         bst["world"] = (bst["world"][0] - sdx, bst["world"][1] - sdy)
-                bst["prev"] = frame
+                bst["prev"], bst["prev_t"] = frame, now
                 wx, wy = bst["world"]
                 mm_ok = False
                 if mmap:
@@ -5917,6 +5977,8 @@ def run(cfg):
                     tcf_ = cfg["town"]
                     mkey = tcf_.get("stage") if town_mode(tcf_) == "expedition" and tcf_.get("stage") \
                         else "節慶主持人"
+                    as_ = mcfg.get("arena_stages") or []
+                    mmap.arena_on = "*" in as_ or mkey in as_
                     mmap.update(frame, now, bst["world"], mkey)
                     mm_ok = not dry and mmap.ready(now)
                 # 頭目快出現（例如斐揚洞穴 13:40 之後）：停在原地，等鐘出現再躲；頭目死後倒數也不動
@@ -5958,7 +6020,10 @@ def run(cfg):
                         wall_ok = lambda v, dist_: mmap.free_dist(v, min(_mmod.LOOK, dist_ / (
                             mmap.scale or _mmod.DEFAULT_SCALE) + 1)) >= min(_mmod.LOOK, dist_ / (
                             mmap.scale or _mmod.DEFAULT_SCALE)) - 0.01
-                    esc_ = dodger.escape(lc, now, wall_ok=wall_ok, prefer=d)
+                    ar_ = mmap.arena_state() if mm_ok else None
+                    # 圍牆場地裡靠近牆的時候：同樣距離的安全點，選往場地中央的那個
+                    esc_ = dodger.escape(lc, now, wall_ok=wall_ok,
+                                         prefer=ar_[0] if ar_ is not None and ar_[1] >= 0.6 else d)
                     if esc_ is not None:
                         d = esc_[0]
                         if dodger.stats["dodge"] == 1 or now >= GAME.get("dodge_log_next", 0):
@@ -5983,7 +6048,8 @@ def run(cfg):
                     hp_low_ = bool(hp_ and hp_[1] and hp_[0] < hp_[1] * mcfg.get("boss_kite_hp", 0.85))
                     if mvp_on and mt_ >= mcfg.get("boss_capture_from", 830):
                         kite_why = "MVP 在場"
-                    elif mvp_on and (hp_low_ or GAME.get("kite_why") == "頭目在場、在掉血"):
+                    elif mvp_on and (hp_low_ or (GAME.get("kite_why") == "頭目在場、在掉血"
+                                                 and not kite_release(now, hp_, mcfg))):
                         # 一般頭目：滿血時照常撿東西（只躲紅色預警）；開始掉血才不撿、繞圈躲
                         kite_why = "頭目在場、在掉血"
                     elif not mvp_on and any(t_ - prep_ <= mt_ < t_ + 5 and
@@ -6008,6 +6074,8 @@ def run(cfg):
                     if kite_why:
                         kh_ = GAME.setdefault("kite_hist", [])
                         kh_.append((kite_why, now))
+                        if not GAME.get("kite_why"):
+                            GAME["kite_t0"] = now
                         del kh_[:-20]
                         hp_ = GAME.get("last_hp")
                         log(f"{kite_why} → 不追遠處的東西，往怪少、空曠的地方繞圈移動"
@@ -6021,9 +6089,14 @@ def run(cfg):
                     free_ = None
                     if mm_ok:
                         free_ = lambda v: mmap.free_dist(v, _mmod.LOOK) / _mmod.LOOK
-                    kd_ = dodger.kite(lc, now, d, bst["world"], free_)
+                    ar_ = mmap.arena_state() if mm_ok else None
+                    kd_ = dodger.kite(lc, now, d, bst["world"], free_,
+                                      arena=(ar_[0], ar_[1]) if ar_ is not None else None)
                     if kd_ is not None:
-                        d = blend(d, kd_, 0.6)
+                        d = arena_kite_dir(d, kd_, ar_, mmap.steer if ar_ is not None else None)
+                        if ar_ is not None and not GAME.get("arena_logged"):
+                            GAME["arena_logged"] = True
+                            log("圍牆場地走位：在場地中間繞圈，靠近牆就往中央拉回來（不會再被擠到牆角）")
                         MOVER.set(d, True, center)
                         time.sleep(0.03)
                         continue

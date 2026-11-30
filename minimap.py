@@ -186,6 +186,90 @@ def astar(obst, start, goal, max_nodes=12000):
     return None
 
 
+# ---------------------------------------------------------------------
+#  被牆圍起來的場地（例如「哥布靈王座」：整場都在一個四方形的圍牆裡面打）
+# ---------------------------------------------------------------------
+def _runs(line, lo):
+    """一排 0/1 → 連續是 1、長度至少 lo 的區段 [(開始, 結束)]"""
+    d = np.diff(np.concatenate(([0], line.astype(np.int8), [0])))
+    st, en = np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]
+    return [(int(a), int(b)) for a, b in zip(st, en) if b - a >= lo]
+
+
+def wall_mask(bg, seen, pos):
+    """小地圖上「像牆」的顏色：比自己附近的地板暗很多，或是灰灰的（石牆）、又比地板暗一點"""
+    H, W = seen.shape
+    hsv = cv2.cvtColor(cv2.blur(bg, (3, 3)), cv2.COLOR_BGR2HSV)
+    sat, v = hsv[..., 1].astype(np.float32), hsv[..., 2].astype(np.float32)
+    px, py = pos
+    R = int(0.22 * W)
+    ya, yb, xa, xb = max(0, int(py) - R), min(H, int(py) + R), max(0, int(px) - R), min(W, int(px) + R)
+    sub = seen[ya:yb, xa:xb]
+    if sub.size == 0 or sub.sum() < 0.4 * sub.size:
+        return None
+    floor = float(np.median(v[ya:yb, xa:xb][sub]))
+    return (((v < 0.70 * floor) | ((sat < 75) & (v < 0.95 * floor))) & seen).astype(np.uint8)
+
+
+def _wall_bands(dark, unk, lo, thick, p_other, R):
+    """找橫的牆：每一列裡夠長、大部分是牆色的區段；連續幾列算同一道牆（太厚的是一大片暗色，不是牆）。
+    回傳 [(第一列, 最後一列, 左端, 右端)]"""
+    rows = {}
+    for y in range(dark.shape[0]):
+        for a, b in _runs(unk[y], lo):
+            if dark[y, a:b].mean() < 0.6 or a > p_other + R or b < p_other - R:
+                continue
+            if y not in rows or b - a > rows[y][1] - rows[y][0]:
+                rows[y] = (a, b)
+    out, ys, i = [], sorted(rows), 0
+    while i < len(ys):
+        j = i
+        while j + 1 < len(ys) and ys[j + 1] == ys[j] + 1:
+            j += 1
+        if j - i + 1 <= thick:
+            out.append((ys[i], ys[j], min(rows[y][0] for y in ys[i:j + 1]), max(rows[y][1] for y in ys[i:j + 1])))
+        i = j + 1
+    return out
+
+
+def find_arena(bg, seen, pos, gap=9, thick=11):
+    """自己是不是站在一圈四方形的圍牆裡面。是 → 回傳圍牆裡面能走的範圍 (x0, y0, x1, y1)（小地圖像素）。
+    條件很嚴：上下左右四道細細的牆、而且要接成一圈；一般的地圖（山洞、城鎮、野外）不會符合。"""
+    if bg is None or seen is None or pos is None:
+        return None
+    H, W = seen.shape
+    dark = wall_mask(bg, seen, pos)
+    if dark is None:
+        return None
+    px, py = pos
+    lo, R = int(0.18 * W), int(0.12 * W)
+    # 圖示（自己的箭頭、寶箱、頭目的紅點）蓋住的地方看不到地形 → 當成「可能是牆」，牆才不會被圖示切斷
+    unk = ((dark > 0) | ~seen).astype(np.uint8)
+    hz = cv2.morphologyEx(unk, cv2.MORPH_CLOSE, np.ones((1, gap), np.uint8)) > 0
+    vt = cv2.morphologyEx(unk, cv2.MORPH_CLOSE, np.ones((gap, 1), np.uint8)) > 0
+    hb = _wall_bands(dark, hz, lo, thick, px, R)
+    vb = _wall_bands(dark.T, vt.T, lo, thick, py, R)
+
+    def pairs(bs, p, size):
+        out = []
+        for i, a in enumerate(bs):
+            for b in bs[i + 1:]:
+                lo_, hi_ = a[1] + 1, b[0] - 1          # 兩道牆中間能走的範圍
+                if 0.15 * size <= hi_ - lo_ <= 0.7 * size and lo_ - 3 <= p <= hi_ + 3:
+                    out.append((lo_, hi_, a, b))
+        return out
+    best = None
+    for y0, y1, t, b in pairs(hb, py, H):
+        for x0, x1, l, r in pairs(vb, px, W):
+            # 四道牆要接成一圈
+            if any(s_[2] > x0 + 3 or s_[3] < x1 - 3 for s_ in (t, b)) or \
+                    any(s_[2] > y0 + 3 or s_[3] < y1 - 3 for s_ in (l, r)):
+                continue
+            if best is None or (x1 - x0) * (y1 - y0) < (best[2] - best[0]) * (best[3] - best[1]):
+                best = (int(x0), int(y0), int(x1), int(y1))
+    return best
+
+
 _DIRS8 = [(math.cos(a), math.sin(a)) for a in [i * math.pi / 4 for i in range(8)]]
 _DIRS16 = [(math.cos(a), math.sin(a)) for a in [i * math.pi / 8 for i in range(16)]]
 
@@ -224,6 +308,7 @@ class MiniMap:
         self.disabled = False
         self.err_logged = False
         self.ready_logged = False
+        self.arena_on = False     # 這一關要不要找「被牆圍起來的場地」（由主程式依關卡設定）
         self._clear_model()
         self.new_game()
 
@@ -273,6 +358,8 @@ class MiniMap:
         self.goal_log_t = 0.0
         self.save_t = time.time() + 90
         self.stats = {"steer": 0, "reroute": 0, "unreach": 0, "goals": 0, "picked": 0}
+        self.arena = None           # 圍牆裡面能走的範圍 (x0, y0, x1, y1)
+        self.arena_obs, self.arena_next, self.arena_logged = [], 0.0, False
 
     def _file(self, name):
         safe = re.sub(r"[^\w一-鿿]+", "_", name).strip("_") or "map"
@@ -442,6 +529,11 @@ class MiniMap:
         if self.pos is None or now - self.pos_t > 1.0:
             return
         px, py = self.pos
+        if self.arena_on and now >= self.arena_next:
+            try:
+                self._update_arena(now)
+            except Exception:           # 找場地出錯不能讓整個小地圖停掉
+                self.arena_next = now + 30
         # 走過的路
         if self.visit is None or self.visit.shape != mm.shape[:2] or self.block is None \
                 or self.block.shape != mm.shape[:2]:
@@ -489,6 +581,46 @@ class MiniMap:
                         self.scale = float(np.median(self.scale_obs))
                     self.hist = [h for h in self.hist if h[0] > old[0]]
 
+    # ---------- 被牆圍起來的場地 ----------
+    def _update_arena(self, now):
+        """每秒看一次自己是不是在一圈圍牆裡面；連續幾次量到差不多的範圍才算數（取最保守的）"""
+        self.arena_next = now + (1.0 if self.arena is None else 4.0)
+        box = find_arena(self.bg, self.seen, self.pos)
+        if box is None:
+            return
+        self.arena_obs.append(box)
+        del self.arena_obs[:-9]
+        if len(self.arena_obs) < 3:
+            return
+        med = [float(np.median([o[i] for o in self.arena_obs])) for i in range(4)]
+        good = [o for o in self.arena_obs if all(abs(o[i] - med[i]) <= 3 for i in range(4))]
+        if len(good) < 3:
+            return
+        new = (max(o[0] for o in good), max(o[1] for o in good), min(o[2] for o in good), min(o[3] for o in good))
+        if new != self.arena:
+            self.arena = new
+            self.obst = None
+            if not self.arena_logged:
+                self.arena_logged = True
+                self.log("小地圖：這一關是被圍牆圍起來的場地 → 走路、躲招都不會再往牆邊和角落擠")
+
+    def arena_state(self):
+        """在圍牆場地裡 → (往場地中央的方向, 離中央多遠 0=正中央 1=貼牆, 離最近的牆幾個小地圖像素)；不是就回傳 None"""
+        if self.arena is None or self.pos is None:
+            return None
+        x0, y0, x1, y1 = self.arena
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        hw, hh = max(1.0, (x1 - x0) / 2.0), max(1.0, (y1 - y0) / 2.0)
+        px, py = self.pos
+        edge = max(abs(px - cx) / hw, abs(py - cy) / hh)
+        wall = min(px - x0, x1 - px, py - y0, y1 - py)
+        # 往中央的方向：哪一邊貼牆貼得兇，那一邊的分量就大（在角落就往斜對角走）
+        vx, vy = (cx - px) / hw, (cy - py) / hh
+        vx, vy = vx * abs(vx), vy * abs(vy)
+        m = math.hypot(vx, vy)
+        vec = (vx / m, vy / m) if m > 1e-6 else (0.0, 0.0)
+        return vec, float(min(1.5, edge)), float(wall)
+
     # ---------- 地形 ----------
     def _obstacles(self, now):
         if self.obst is not None and now - self.obst_t < 0.5 and self.lut is not None:
@@ -514,6 +646,15 @@ class MiniMap:
                 obst = obst | (self.block > 0)
             else:
                 self.block = None
+        if self.arena is not None:
+            # 圍牆場地：牆和牆外面都不能走（牆在小地圖上顏色跟地板差不多，靠顏色學不到）
+            x0, y0, x1, y1 = self.arena
+            obst = obst.copy()
+            # （量到的範圍取的是最保守的，箭頭實際上還能再往牆靠 2 格左右 → 多留 3 格才算牆）
+            obst[:max(0, y0 - 3), :] = True
+            obst[y1 + 4:, :] = True
+            obst[:, :max(0, x0 - 3)] = True
+            obst[:, x1 + 4:] = True
         self.obst, self.obst_t = obst, now
         return obst
 
@@ -878,6 +1019,9 @@ class MiniMap:
         if self.goal_path:
             for a, b in zip(self.goal_path, self.goal_path[1:]):
                 cv2.line(img, (a[0] * 3, a[1] * 3), (b[0] * 3, b[1] * 3), (0, 255, 0), 2)
+        if self.arena is not None:
+            x0, y0, x1, y1 = self.arena
+            cv2.rectangle(img, (x0 * 3, y0 * 3), (x1 * 3 + 2, y1 * 3 + 2), (255, 255, 0), 1)
         if self.pos is not None:
             p = (int(self.pos[0] * 3), int(self.pos[1] * 3))
             cv2.circle(img, p, 6, (0, 255, 0), 2)
@@ -914,5 +1058,5 @@ for _n, _d in (("ready", False), ("steer", lambda a: a[0] if a else None),
                ("route", lambda a: a[0] if a else None), ("goal_dir", None), ("explore_dir", None),
                ("escape_dir", None), ("mark_block", None), ("add_items", None), ("magnet_near", False),
                ("goal_close", False), ("debug_image", None), ("save", None),
-               ("free_dist", lambda a: a[1] if len(a) > 1 else 0.0)):
+               ("free_dist", lambda a: a[1] if len(a) > 1 else 0.0), ("arena_state", None)):
     _safe(_n, _d)
