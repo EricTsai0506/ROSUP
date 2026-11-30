@@ -42,7 +42,17 @@ jobs:
           Copy-Item *.txt dist\RoBot\
           Copy-Item templates dist\RoBot\templates -Recurse
           Copy-Item defaults dist\RoBot\defaults -Recurse
+          # 套件版本的代號（Python＋所有套件的版本）：代號沒變的話 _internal 不用換，更新只要下載小包
+          $dep = (python tools/deps_id.py dist\RoBot\_internal\deps_id.txt).Trim()
+          Write-Host "deps id = $dep"
           Compress-Archive -Path dist\RoBot -DestinationPath RoBot-win.zip
+          # 小包：只有 RoBot.exe（程式本身都在裡面）和說明、範本，大約 7 MB；完整包 110 MB
+          New-Item -ItemType Directory -Path core\RoBot | Out-Null
+          Copy-Item dist\RoBot\RoBot.exe core\RoBot\
+          Copy-Item dist\RoBot\*.txt core\RoBot\
+          Copy-Item dist\RoBot\templates core\RoBot\templates -Recurse
+          Copy-Item dist\RoBot\defaults core\RoBot\defaults -Recurse
+          Compress-Archive -Path core\RoBot -DestinationPath "RoBot-core-$dep.zip"
           Set-Content -Path dist\RoBot\no_update.flag -Value "沒有線上更新的版本"
           Compress-Archive -Path dist\RoBot -DestinationPath RoBot-win-noupdate.zip
           Remove-Item dist\RoBot\no_update.flag
@@ -57,4 +67,5 @@ jobs:
             RoBot-win.zip
             RoBot-win-noupdate.zip
             RoBot-src.zip
+            RoBot-core-*.zip
           body_path: RELEASE_NOTES.md

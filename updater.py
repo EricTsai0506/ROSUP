@@ -10,6 +10,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -18,8 +19,36 @@ FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 ASSET_EXE = "RoBot-win.zip"      # exe 版（GitHub 自動打包好的）
 ASSET_SRC = "RoBot-src.zip"      # 原始碼版（用 run.bat 執行的人）
+# 小包：RoBot-core-<套件代號>.zip，只有 RoBot.exe 和說明、範本（約 7 MB）。
+# 自己 _internal 資料夾裡的 deps_id.txt 跟新版的代號一樣（Python 和套件的版本都沒變）才能用，不一樣就下載完整包
+ASSET_CORE = "RoBot-core-{dep}.zip"
 KEEP_FILES = ["bot_config.json", "town_route.json", "town_route_expedition.json", "license.key", "license.state"]
 KEEP_DIRS = ["edge_profile", "logs", "minimap"]
+
+
+def local_deps_id():
+    """這一份程式的套件代號（打包時寫在 _internal 資料夾的 deps_id.txt）；沒有（舊版、原始碼版）就回傳空字串"""
+    if not FROZEN:
+        return ""
+    try:
+        with open(os.path.join(BASE_DIR, "_internal", "deps_id.txt"), encoding="ascii") as f:
+            dep = f.read().strip()
+        return dep if dep.isalnum() and 6 <= len(dep) <= 40 else ""
+    except Exception:
+        return ""
+
+
+def pick_asset(assets, frozen=None, dep=None):
+    """從新版的檔案裡挑要下載哪一個。回傳 (asset, 是不是小包)；找不到回傳 (None, False)"""
+    frozen = FROZEN if frozen is None else frozen
+    by = {a.get("name"): a for a in assets or []}
+    if not frozen:
+        return by.get(ASSET_SRC), False
+    dep = local_deps_id() if dep is None else dep
+    core = by.get(ASSET_CORE.format(dep=dep)) if dep else None
+    if core is not None and 0 < core.get("size", 0) < 40 * 1024 * 1024:
+        return core, True
+    return by.get(ASSET_EXE), False
 
 
 def parse_ver(v):
@@ -119,44 +148,106 @@ def check(repo, current, token=""):
     if parse_ver(latest) <= parse_ver(current):
         return None
     want = ASSET_EXE if FROZEN else ASSET_SRC
-    asset = next((a for a in rel.get("assets", []) if a.get("name") == want), None)
+    asset, small = pick_asset(rel.get("assets", []))
     if asset is None:
         raise RuntimeError(f"新版 {latest} 裡找不到 {want}（可能還在打包，等幾分鐘再試）")
     # 私人儲存庫要用 API 網址＋token 下載；公開的用一般下載網址
-    url = asset["url"] if token else asset["browser_download_url"]
-    return {"version": latest.lstrip("vV"), "notes": rel.get("body") or "",
-            "url": url, "size": asset.get("size", 0)}
+    key = "url" if token else "browser_download_url"
+    info = {"version": latest.lstrip("vV"), "notes": rel.get("body") or "",
+            "url": asset[key], "size": asset.get("size", 0), "small": small}
+    if small:       # 小包下載失敗、或解開來不對 → 還可以改下載完整包
+        full = next((a for a in rel.get("assets", []) if a.get("name") == ASSET_EXE), None)
+        if full is not None:
+            info["full_url"], info["full_size"] = full[key], full.get("size", 0)
+    return info
 
 
-def download(info, token="", progress=None):
-    """下載並解壓到暫存資料夾，回傳新版檔案所在的資料夾"""
-    tmp = tempfile.mkdtemp(prefix="robot_update_")
-    zpath = os.path.join(tmp, "update.zip")
-    req = urllib.request.Request(info["url"], headers={"User-Agent": "RoBot-updater"})
-    if token:
-        req.add_header("Authorization", f"Bearer {token}")
-        req.add_header("Accept", "application/octet-stream")
-    with urllib.request.urlopen(req, timeout=60, context=_ssl_ctx()) as r, \
-            open(zpath, "wb") as f:
-        total = int(r.headers.get("Content-Length") or info.get("size") or 0)
-        done = 0
-        while True:
-            chunk = r.read(1 << 16)
-            if not chunk:
-                break
-            f.write(chunk)
-            done += len(chunk)
-            if progress and total:
-                progress(done, total)
+def _fetch(url, zpath, token="", progress=None, size_hint=0, tries=6):
+    """下載到 zpath。連線斷掉、卡住不動會從斷掉的地方接著抓（最多重試幾次），不用整個重來"""
+    done, total, fails = 0, 0, 0
+    open(zpath, "wb").close()
+    while True:
+        req = urllib.request.Request(url, headers={"User-Agent": "RoBot-updater"})
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+            req.add_header("Accept", "application/octet-stream")
+        if done:
+            req.add_header("Range", f"bytes={done}-")
+        try:
+            with urllib.request.urlopen(req, timeout=30, context=_ssl_ctx()) as r:
+                if done and getattr(r, "status", 200) != 206:
+                    done = 0                      # 伺服器不給續傳 → 從頭來
+                    open(zpath, "wb").close()
+                if not total:
+                    total = done + int(r.headers.get("Content-Length") or 0) or int(size_hint or 0)
+                with open(zpath, "ab") as f:
+                    while True:
+                        chunk = r.read(1 << 17)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        done += len(chunk)
+                        fails = 0
+                        if progress and total:
+                            progress(done, total)
+            if not total or done >= total:
+                return done
+        except Exception:
+            fails += 1
+            if fails >= tries:
+                raise
+            time.sleep(min(8, 1.5 * fails))
+            continue
+        fails += 1                                # 沒出錯但沒抓完（連線被切掉）→ 接著抓
+        if fails >= tries:
+            raise RuntimeError(f"下載到一半中斷（{done}/{total}）")
+
+
+def _unpack(zpath, tmp):
     out = os.path.join(tmp, "new")
+    shutil.rmtree(out, ignore_errors=True)
     with zipfile.ZipFile(zpath) as z:
         z.extractall(out)
     # 找到真正放程式的那層（有 RoBot.exe 或 gui.py 的資料夾）
     marker = "RoBot.exe" if FROZEN else "gui.py"
     for root, _dirs, files in os.walk(out):
         if marker in files:
-            return tmp, root
+            return root
     raise RuntimeError(f"下載的檔案裡找不到 {marker}")
+
+
+def download(info, token="", progress=None):
+    """下載並解壓到暫存資料夾，回傳 (暫存資料夾, 新版檔案所在的資料夾)。
+    info["stats"] 會記下這次下載了多大、花了幾秒（寫進紀錄，之後才知道慢在哪）"""
+    tmp = tempfile.mkdtemp(prefix="robot_update_")
+    zpath = os.path.join(tmp, "update.zip")
+    t0 = time.time()
+    try:
+        n = _fetch(info["url"], zpath, token, progress, info.get("size", 0))
+        src = _unpack(zpath, tmp)
+        info["stats"] = {"bytes": n, "sec": time.time() - t0, "small": bool(info.get("small"))}
+    except Exception:
+        if not (info.get("small") and info.get("full_url")):
+            raise
+        # 小包有問題 → 改下載完整包
+        t0 = time.time()
+        n = _fetch(info["full_url"], zpath, token, progress, info.get("full_size", 0))
+        src = _unpack(zpath, tmp)
+        info["stats"] = {"bytes": n, "sec": time.time() - t0, "small": False, "fallback": True}
+    return tmp, src
+
+
+def stats_text(st):
+    """「下載 7.1 MB，花了 4 秒（每秒 1.8 MB）」"""
+    if not st:
+        return ""
+    mb = st.get("bytes", 0) / 1048576.0
+    sec = max(0.1, st.get("sec", 0))
+    kind = "小包" if st.get("small") else "完整包"
+    t = f"{int(sec) // 60} 分 {int(sec) % 60} 秒" if sec >= 60 else f"{sec:.0f} 秒"
+    sp = mb / sec
+    sps = f"{sp:.1f} MB" if sp >= 1 else f"{sp * 1024:.0f} KB"
+    return f"下載{kind} {mb:.1f} MB，花了 {t}（平均每秒 {sps}）"
 
 
 PENDING = os.path.join(BASE_DIR, "update_pending.json")

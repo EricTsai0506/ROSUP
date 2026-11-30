@@ -1147,15 +1147,22 @@ class App:
                            "或下載新版手動解壓覆蓋。")
             return
         self.save_cfg(quiet=True)
-        self.add_log(f"下載新版 v{info['version']}…")
-        last = [-1]
+        mb_ = info.get("size", 0) / 1048576.0
+        self.add_log(f"下載新版 v{info['version']}（{'小包' if info.get('small') else '完整包'}，{mb_:.0f} MB）…")
+        last = [-1, 0.0]
+        t_dl = time.time()
 
         def prog(done, total):
             pct = int(done * 100 / total)
+            now_ = time.time()
+            if now_ - last[1] >= 0.5 or done >= total:          # 視窗上的字半秒更新一次：看得到速度
+                last[1] = now_
+                sp = done / 1048576.0 / max(0.5, now_ - t_dl)
+                sps = f"{sp:.1f} MB" if sp >= 1 else f"{sp * 1024:.0f} KB"
+                self.set_upd(f"下載中 {pct}%（{done / 1048576:.0f}/{total / 1048576:.0f} MB，每秒 {sps}）")
             if pct // 10 != last[0]:
                 last[0] = pct // 10
                 self.q.put(f"  下載中 {pct}%")
-                self.set_upd(f"下載中 {pct}%")
 
         def work():
             try:
@@ -1164,6 +1171,16 @@ class App:
                 self.q.put(f"下載失敗：{e}")
                 self.root.after(0, lambda m=str(e): messagebox.showwarning(APP_TITLE, f"下載失敗：{m}"))
                 return
+            st_ = updater.stats_text(info.get("stats"))
+            if st_:
+                self.q.put("  " + st_)
+                try:        # 寫進更新紀錄：之後覺得更新很慢，可以看是下載慢還是別的地方慢
+                    os.makedirs(os.path.join(updater.BASE_DIR, "logs"), exist_ok=True)
+                    with open(os.path.join(updater.BASE_DIR, "logs", "update.log"), "a", encoding="mbcs" if os.name == "nt"
+                              else "utf-8", errors="replace") as f_:
+                        f_.write(f"==== {time.strftime('%Y/%m/%d %H:%M:%S')} v{info['version']} {st_}\n")
+                except Exception:
+                    pass
             self.q.put("下載完成，關閉程式並換成新版…")
             self.set_upd("下載完成，程式會關掉，幾秒後自動重開")
 
