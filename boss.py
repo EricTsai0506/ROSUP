@@ -110,6 +110,7 @@ NEW_RED = 18          # 跟 0.4~3 秒前同一塊地面比，偏紅多這麼多 
 HIST_SEC = 3.0
 ARENA_IN, ARENA_EDGE = 0.35, 0.8   # 圍牆場地：離中央超過 35% 開始往回拉，80% 以上全力往回
 ARENA_PULL = 2.8
+SENS_RING, SENS_NEAR, SENS_CLEAR = 0.10, 0.045, 1.6   # 單挑時的判斷：周圍一圈、附近（2 倍半徑）、閃避時多留的距離
 GRASS_RED = 35        # 草地上的紅色預警（偏橘）：要比原本的地面紅這麼多
 
 
@@ -122,6 +123,8 @@ class BossDodge:
         self.until = 0
         self.stats = {"dodge": 0}
         self.active_since = None
+        # 頭目貼身單挑時（例如哥布靈王離開王座衝過來）：預警離角色很近就先閃、閃的時候多留一點距離
+        self.sens = False
 
     def _new_red(self, frame, now, world, lc=None):
         """跟前幾秒「同一塊地面」比較，新變紅的地方（紅色預警剛畫出來）。
@@ -244,7 +247,29 @@ class BossDodge:
         if self.mask is None:
             return False
         # 角色自己的圖、腳下的白圈不會是紅色 → 看角色周圍一圈
-        return _disk_hit(self.mask, lc[0] / DS, lc[1] / DS, CHAR_R * 1.5 / DS, CHAR_R * 0.6 / DS) > 0.2
+        ring = _disk_hit(self.mask, lc[0] / DS, lc[1] / DS, CHAR_R * 1.5 / DS, CHAR_R * 0.6 / DS)
+        if ring > 0.2:
+            return True
+        if self.sens:
+            # 單挑時頭目的預警常常是「從角色腳邊開始」的一條（頭目就站在角色身上往外衝），
+            # 周圍一圈只蓋到一小角，但照樣會被打中 → 預警碰到角色附近就算
+            return ring > SENS_RING or _disk_hit(self.mask, lc[0] / DS, lc[1] / DS, CHAR_R * 2.0 / DS) > SENS_NEAR
+        return False
+
+    def _axis(self, lc, rad=170):
+        """角色附近的預警是不是長條形：是 → 回傳長條的方向（單位向量），不是 → None"""
+        H, W = self.mask.shape
+        cx, cy, r = lc[0] / DS, lc[1] / DS, rad / DS
+        x0, x1, y0, y1 = max(0, int(cx - r)), min(W, int(cx + r) + 1), max(0, int(cy - r)), min(H, int(cy + r) + 1)
+        ys, xs = np.nonzero(self.mask[y0:y1, x0:x1])
+        if len(xs) < 12:
+            return None
+        pts = np.stack([xs, ys], 1).astype(np.float32)
+        pts -= pts.mean(0)
+        w, v = np.linalg.eigh(np.cov(pts.T))
+        if w[1] < 1e-6 or w[0] / w[1] > 0.3:        # 不夠細長（圓圈、一大片）→ 不算
+            return None
+        return float(v[0, 1]), float(v[1, 1])
 
     def escape(self, lc, now, wall_ok=None, prefer=None):
         """站在預警範圍裡 → 找最近的安全點，回傳 (方向, 距離像素)；不在裡面回傳 None。
@@ -255,26 +280,33 @@ class BossDodge:
         # 剛決定的方向持續一下，避免左右抖
         if self.dir is not None and now < self.until:
             return self.dir
-        cx, cy, r = lc[0] / DS, lc[1] / DS, CHAR_R / DS
+        cx, cy = lc[0] / DS, lc[1] / DS
+        axis = self._axis(lc) if self.sens else None
         best = None
-        for k in range(DIRS):
-            a = 2 * math.pi * k / DIRS
-            dx, dy = math.cos(a), math.sin(a)
-            for step in range(2, 80, 2):        # 縮小後 2 格 = 8 像素
-                fx, fy = cx + dx * step, cy + dy * step
-                frac = _disk_hit(self.mask, fx, fy, r)
-                if frac >= 1.0 and not (0 <= fx < self.mask.shape[1] and 0 <= fy < self.mask.shape[0]):
-                    break
-                if frac <= 0.03:
-                    dist = step * DS
-                    score = dist
-                    if prefer is not None:
-                        score -= 25 * (dx * prefer[0] + dy * prefer[1])
-                    if wall_ok is not None and not wall_ok((dx, dy), dist):
-                        score += 400
-                    if best is None or score < best[0]:
-                        best = (score, (dx, dy), dist)
-                    break
+        # 單挑時先找「離預警有一段距離」的安全點（預警畫的範圍常比實際打到的小一點）；找不到再照平常的標準
+        for r in ((CHAR_R * SENS_CLEAR / DS, CHAR_R / DS) if self.sens else (CHAR_R / DS,)):
+            for k in range(DIRS):
+                a = 2 * math.pi * k / DIRS
+                dx, dy = math.cos(a), math.sin(a)
+                for step in range(2, 80, 2):        # 縮小後 2 格 = 8 像素
+                    fx, fy = cx + dx * step, cy + dy * step
+                    frac = _disk_hit(self.mask, fx, fy, r)
+                    if frac >= 1.0 and not (0 <= fx < self.mask.shape[1] and 0 <= fy < self.mask.shape[0]):
+                        break
+                    if frac <= 0.03:
+                        dist = step * DS
+                        score = dist
+                        if prefer is not None:
+                            score -= 25 * (dx * prefer[0] + dy * prefer[1])
+                        if axis is not None:        # 長條形的預警：橫著走出去，不要沿著長條跑
+                            score += 45 * abs(dx * axis[0] + dy * axis[1])
+                        if wall_ok is not None and not wall_ok((dx, dy), dist):
+                            score += 400
+                        if best is None or score < best[0]:
+                            best = (score, (dx, dy), dist)
+                        break
+            if best is not None:
+                break
         if best is None:
             return None
         self.dir = (best[1], best[2])

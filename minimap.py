@@ -360,6 +360,9 @@ class MiniMap:
         self.stats = {"steer": 0, "reroute": 0, "unreach": 0, "goals": 0, "picked": 0}
         self.arena = None           # 圍牆裡面能走的範圍 (x0, y0, x1, y1)
         self.arena_obs, self.arena_next, self.arena_logged = [], 0.0, False
+        # 頭目的王座：場地上緣中間一個不動的小紅點。紅點不見了 = 頭目離開王座、下場追人
+        self.throne, self.throne_obs = None, []
+        self.throne_miss, self.throne_chk_t = None, 0.0
 
     def _file(self, name):
         safe = re.sub(r"[^\w一-鿿]+", "_", name).strip("_") or "map"
@@ -482,6 +485,11 @@ class MiniMap:
         mm = frame[my:my + mh, mx:mx + mw]
         red, white, gold = _masks(mm)
         self._find_icons(red, gold)
+        if self.arena is not None:
+            try:
+                self._track_throne(red, now)
+            except Exception:
+                self.throne_miss = None
 
         # 自己的位置
         cands = find_arrow(mm, red, white)
@@ -603,6 +611,48 @@ class MiniMap:
             if not self.arena_logged:
                 self.arena_logged = True
                 self.log("小地圖：這一關是被圍牆圍起來的場地 → 走路、躲招都不會再往牆邊和角落擠")
+
+    def _track_throne(self, red, now):
+        """圍牆場地：頭目平常坐在場地上緣中間，小地圖上是一個不動的實心小紅點（會一大一小閃）。
+        先認出王座的位置，之後每張畫面看紅點還在不在"""
+        x0, y0, x1, y1 = self.arena
+        n, _lab, st, cen = cv2.connectedComponentsWithStats(red.astype(np.uint8))
+        pts = []
+        for i in range(1, n):
+            x, y, w, h, a = st[i]
+            if 4 <= w <= 12 and 3 <= h <= 10 and 12 <= a <= 70 and a / float(w * h) >= 0.55:
+                pts.append((float(cen[i][0]), float(cen[i][1])))
+        if self.throne is None:
+            mid = (x0 + x1) / 2.0
+            for cx, cy in pts:
+                if abs(cy - y0) <= 7 and abs(cx - mid) <= 0.2 * (x1 - x0):
+                    self.throne_obs.append((now, cx, cy))
+            self.throne_obs = [o for o in self.throne_obs if now - o[0] <= 30][-60:]
+            if len(self.throne_obs) >= 8:
+                mx_ = float(np.median([o[1] for o in self.throne_obs]))
+                my_ = float(np.median([o[2] for o in self.throne_obs]))
+                good = [o for o in self.throne_obs if math.hypot(o[1] - mx_, o[2] - my_) <= 2.5]
+                # 同一個位置看到很多次、前後隔了 3 秒以上（不是剛好飄過去的東西）
+                if len(good) >= 8 and good[-1][0] - good[0][0] >= 3.0:
+                    self.throne = (mx_, my_)
+                    self.throne_miss, self.throne_chk_t = None, now
+            return
+        tx, ty = self.throne
+        gap = now - self.throne_chk_t > 1.0          # 中間有一段沒在看（選單蓋住）→ 重新計時
+        self.throne_chk_t = now
+        seen = any(math.hypot(cx - tx, cy - ty) <= 3.5 for cx, cy in pts)
+        if not seen and self.pos is not None and math.hypot(self.pos[0] - tx, self.pos[1] - ty) < 12:
+            seen = True                               # 自己的箭頭蓋住王座了 → 看不到，當成還在
+        if seen:
+            self.throne_miss = None
+        elif self.throne_miss is None or gap:
+            self.throne_miss = now
+
+    def boss_away(self, now):
+        """頭目是不是離開王座了（小地圖上王座的紅點連續 1 秒以上看不到）。不知道王座在哪就回傳 False"""
+        if self.throne is None or self.throne_miss is None or now - self.throne_chk_t > 1.0:
+            return False
+        return now - self.throne_miss >= 1.0
 
     def arena_state(self):
         """在圍牆場地裡 → (往場地中央的方向, 離中央多遠 0=正中央 1=貼牆, 離最近的牆幾個小地圖像素)；不是就回傳 None"""
@@ -1058,5 +1108,5 @@ for _n, _d in (("ready", False), ("steer", lambda a: a[0] if a else None),
                ("route", lambda a: a[0] if a else None), ("goal_dir", None), ("explore_dir", None),
                ("escape_dir", None), ("mark_block", None), ("add_items", None), ("magnet_near", False),
                ("goal_close", False), ("debug_image", None), ("save", None),
-               ("free_dist", lambda a: a[1] if len(a) > 1 else 0.0), ("arena_state", None)):
+               ("free_dist", lambda a: a[1] if len(a) > 1 else 0.0), ("arena_state", None), ("boss_away", False)):
     _safe(_n, _d)

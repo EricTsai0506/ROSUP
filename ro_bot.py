@@ -118,7 +118,7 @@ def _new_mss():
     return mss.MSS() if hasattr(mss, "MSS") else mss.mss()
 
 
-VERSION = "1.6.16"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
+VERSION = "1.6.17"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
 FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "bot_config.json")
@@ -393,6 +393,8 @@ DEFAULT_CONFIG = {
         "swarm_kite_hp": 0.9,        # 出現「一大群怪物包圍」時，HP 低於這個比例才繞圈躲（1 = 每次都躲）
         "end_capture": 5,            # 一局提早結束（還沒到 13:50 就結束，多半是角色倒下）→ 存最後 20 秒截圖，每次啟動存幾場
         "arena_stages": ["哥布靈王座"],   # 整場都在圍牆裡面打的關卡：認出圍牆，不往牆邊、角落擠（"*" = 每一關都試著找圍牆）
+        "duel_times": {"哥布靈王座": [180, 360]},   # 頭目離開王座、下場貼身單挑的時間（秒）：快到的時候先停止撿東西、開始繞圈
+        "duel_prep_sec": 12,
         "boss_resume_hp": 0.97,      # 頭目一直在場的關卡（打超過 90 秒）：HP 回到這個比例以上就回去撿東西，再掉血再躲
     },
     "browser": {
@@ -2487,6 +2489,20 @@ def same_boss_back(name, now):
         return False
     a, b = _rep.boss_name(bl[-1].get("name")), _rep.boss_name(name)
     return a == _rep.NO_NAME or b == _rep.NO_NAME or a == b
+
+
+def duel_soon(timer, stage, mcfg):
+    """這一關的頭目是不是快要離開王座、下場單挑了（照設定的時間，提前幾秒開始準備）"""
+    ts = (mcfg.get("duel_times") or {}).get(stage) or []
+    p = mcfg.get("duel_prep_sec", 12)
+    return bool(stage) and any(t - p <= timer < t + 10 for t in ts)
+
+
+def hud_live(frame):
+    """戰鬥畫面是不是「正在跑」：上方中間的計時器是白底的；選單、結算畫面蓋住時整個畫面會變暗"""
+    H, W = frame.shape[:2]
+    c = frame[int(.012 * H):int(.058 * H), int(.455 * W):int(.545 * W)]
+    return c.size > 0 and float((c.max(axis=2) >= 215).mean()) >= 0.55
 
 
 def kite_release(now, hp, mcfg):
@@ -4820,6 +4836,10 @@ def find_modifiers(frame, items, rect):
         if near is not None:
             near["desc"] = near["desc"] or i["text"]
             continue
+        # 說明有兩行的時候，第二行的「上面一行」是第一行說明，不是另一個選項
+        # （以前會多算出一個假的選項，去點它反而把真的那個勾勾點掉）
+        if any(j is not i and blueness(j) <= 65 and abs(j["cy"] - y) < 10 * k for j in txt):
+            continue
         x0, x1 = int(i["x"] - ox - 6), int(i["x"] - ox + 300 * k)
         y0, y1 = int(y - oy - 15 * k), int(y - oy + 13 * k)
         name = ""
@@ -4828,7 +4848,9 @@ def find_modifiers(frame, items, rect):
             name = max(got, key=lambda g: g["w"])["text"].strip() if got else ""
         except Exception:
             pass
-        rows.append({"name": name, "y": y, "desc": i["text"]})
+        if len(norm(name)) > 9 or "。" in name:      # 讀到的是一整句說明，不是名稱 → 不算一個選項
+            continue
+        rows.append({"name": name, "y": y, "desc": i["text"], "guess": True})
     rows.sort(key=lambda r: r["y"])
     for r in rows:
         r["name"] = mod_name(r["name"])
@@ -4844,7 +4866,11 @@ def find_modifiers(frame, items, rect):
         # 打勾的框是實心藍色（滑鼠停在上面會深一點），沒打勾的是白底
         r["on"] = len(px) > 0 and float(((px[:, 0] - px[:, 2] > 40) & (px[:, 0] > 110)).mean()) > 0.4
         r["x"] = bx
-    return rows
+        # 從說明往上推出來、名稱又認不得的：那個位置要真的有勾選框（藍色實心，或亮底的方框）才算
+        if r.get("guess") and r["name"] not in KNOWN_MODS and not r["on"]:
+            dark_ = float((px.min(axis=1) < 200).mean()) if len(px) else 0.0     # 方框的邊線
+            r["drop"] = not (len(px) > 0 and float((px.min(axis=1) > 215).mean()) > 0.45 and 0.06 <= dark_ <= 0.5)
+    return [r for r in rows if not r.get("drop")]
 
 
 KNOWN_MODS = ["更強的首領", "復仇", "薩滿圖騰", "薩滿施法者"]     # 目前看過的加強選項（別的關卡可能有別的，一樣會處理）
@@ -4918,6 +4944,12 @@ def set_modifiers(frame, items, rect, tc, inp, tst):
             st["n"] = 3
             log("加強選項點了 2 輪還是沒對上 → 照目前的選項出發："
                 + "、".join(f"{r['name'] or '？'}{'✓' if r['on'] else '✗'}" for r in rows))
+            try:        # 存一張這個視窗的畫面（固定檔名，不會被其他截圖擠掉），方便之後找原因
+                ok_, buf_ = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                if ok_:
+                    buf_.tofile(os.path.join(LOG_DIR, "mods_dialog.jpg"))
+            except Exception:
+                pass
         return False
     st["n"] += 1
     log("加強選項 → " + "；".join(f"{'打勾' if w else '取消'}「{r['name'] or '（名稱讀不到）'}」" for r, w in todo))
@@ -5233,6 +5265,21 @@ def handle_login(kind, frame, items, rect, cfg, inp):
     return True
 
 
+def menu_gone(sct, rect, twice=False):
+    """選單是不是已經關了（戰鬥畫面又在跑了）。只在戰鬥中用；出錯就當成還沒關"""
+    if GAME.get("phase") != "battle":
+        return False
+    try:
+        if not hud_live(grab(sct, rect)):
+            return False
+        if twice:
+            time.sleep(0.12)
+            return hud_live(grab(sct, rect))
+        return True
+    except Exception:
+        return False
+
+
 def process_menus(kind, sct, rect, cfg, inp, st, dry):
     """連續處理選單，直到畫面上沒有選單為止（累積多次升級時一路選完）"""
     MOVER.set(None, False)
@@ -5247,6 +5294,10 @@ def process_menus(kind, sct, rect, cfg, inp, st, dry):
             misses += 1
             if misses >= (2 if st["first"] else 3):
                 break
+            # 計時器已經亮了 = 選單關了、遊戲在跑 → 不用站著等確認，馬上回去走位
+            # （以前選完會多站 1～2 秒，頭目在旁邊的時候這段時間會白白挨打）
+            if not st["first"] and menu_gone(sct, rect):
+                break
             time.sleep(0.2)
             continue
         misses = 0
@@ -5255,6 +5306,9 @@ def process_menus(kind, sct, rect, cfg, inp, st, dry):
             # 選完後等一下就讀下一張；是不是新的一組卡，由內容（Lv、卡片名稱）判斷，
             # 不比對像素（卡片的光暈、流光動畫會讓像素一直變）
             time.sleep(0.45 if ACTION.get("kind") == "click" else 0.3)
+            # 頭目在場：選單一關就走，連「再讀一次確認」的時間都省下來（要連續兩張畫面都是亮的才算）
+            if GAME.get("mvp_logged") and menu_gone(sct, rect, twice=True):
+                break
     st.update(rerolls=0, banished=0, first=True, card_rerolls=0, card_banishes=0, chest_last=None)
 
 
@@ -5730,7 +5784,7 @@ def run(cfg):
                                 kite_why=None, boss_hp0=None, boss_seen=[], hp_hist=[], hp_drop_until=0,
                                 crowd_until=0, battle_t0=now, boss_log=[], boss_cur=None, hp_min_pct=None,
                                 kite_hist=[], char_lv=None, boss_end_t=0, boss_end_log=None,
-                                mvp_first_t=0, bar_t=0, bar_hit_t=0, arena_logged=False)
+                                mvp_first_t=0, bar_t=0, bar_hit_t=0, arena_logged=False, duel_t=0)
                     GAME.pop("crowd_since", None)
                     if dodger:
                         dodger.stats['dodge'] = 0
@@ -5981,6 +6035,12 @@ def run(cfg):
                     mmap.arena_on = "*" in as_ or mkey in as_
                     mmap.update(frame, now, bst["world"], mkey)
                     mm_ok = not dry and mmap.ready(now)
+                    # 圍牆場地的頭目離開王座（小地圖上王座的紅點不見了）= 下場貼身單挑
+                    if mm_ok and mmap.boss_away(now):
+                        GAME["duel_t"] = now
+                duel = now - GAME.get("duel_t", 0) < 2.5
+                if dodger is not None:
+                    dodger.sens = duel      # 單挑時：預警一靠近角色就閃、閃的時候多留一點距離
                 # 頭目快出現（例如斐揚洞穴 13:40 之後）：停在原地，等鐘出現再躲；頭目死後倒數也不動
                 tcf = cfg["town"]
                 hold = (tcf.get("boss_hold") or {}).get(tcf.get("stage")) \
@@ -6046,7 +6106,11 @@ def run(cfg):
                     prep_ = mcfg.get("boss_prep_sec", 8)
                     hp_ = GAME.get("last_hp")
                     hp_low_ = bool(hp_ and hp_[1] and hp_[0] < hp_[1] * mcfg.get("boss_kite_hp", 0.85))
-                    if mvp_on and mt_ >= mcfg.get("boss_capture_from", 830):
+                    if duel:
+                        kite_why = "頭目離開王座衝過來了"
+                    elif duel_soon(mt_, tcf.get("stage") if town_mode(tcf) == "expedition" else None, mcfg):
+                        kite_why = "頭目快要離開王座了"
+                    elif mvp_on and mt_ >= mcfg.get("boss_capture_from", 830):
                         kite_why = "MVP 在場"
                     elif mvp_on and (hp_low_ or (GAME.get("kite_why") == "頭目在場、在掉血"
                                                  and not kite_release(now, hp_, mcfg))):
