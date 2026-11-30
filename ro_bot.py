@@ -118,7 +118,7 @@ def _new_mss():
     return mss.MSS() if hasattr(mss, "MSS") else mss.mss()
 
 
-VERSION = "1.6.14"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
+VERSION = "1.6.15"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
 FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "bot_config.json")
@@ -333,6 +333,8 @@ DEFAULT_CONFIG = {
         "stage": "普隆德拉原野",       # 遠征要刷的關卡
         "difficulty": "keep",          # 出發前的難度：keep 不調整、min 最簡單、max 最難
         "field_mode": "keep",          # 出發前「模式」：keep 不調整、normal 正常、easy 簡單
+        "modifiers": "keep",           # 遠征難度視窗下面打勾的加強選項：keep 不調整、all 全部打勾、none 全部不打勾、custom 只打勾 modifier_names 裡的
+        "modifier_names": [],          # custom 時要打勾的選項名稱（寫一部分就可以，例如「首領」「復仇」）
         "field_speed": 0,              # 出發前「速度」：0 不調整、1／2／3 = x1／x2／x3
         "boss_hold": {"斐揚洞穴": 820},  # 遠征關卡：計時到幾秒後停在原地（只在躲鐘時移動）
     },
@@ -1066,7 +1068,8 @@ SLOT_RE = re.compile(r"^(技能|道具)\d{2,}$")
 
 
 EXPEDITION_STAGES = ["普隆德拉原野", "普隆德拉地下水道", "失事輪", "柏伊亞嵐島", "斐揚森林",
-                     "斐揚洞穴", "普隆德拉城"]
+                     "斐揚洞穴", "普隆德拉城",
+                     "吉芬原野", "哥布靈營地", "哥布靈王座", "夢羅克金字塔"]     # 11/30 新增（金字塔遊戲還沒開放）
 
 
 def stage_of(text):
@@ -1146,6 +1149,9 @@ def map_name_of(text):
 
 def is_expedition(items):
     joined = " ".join(i["n"] for i in items)
+    if norm("前往野外") in joined:
+        # 出發後的「難度」視窗：11/30 改版後這裡也有一行「你的裝備分數：…需要：…」，不是遠征選關的視窗
+        return False
     n_pass = joined.count(norm("已通"))
     n_mvp = sum(1 for i in items if i["n"].startswith("mvp"))
     return any(k in joined for k in ("装备分", "装分", "备分", "分敷", "分数：")) or \
@@ -1252,6 +1258,10 @@ def detect_menu(items):
     # 暫離彈窗（5 分鐘沒動作被請離）→ 接受
     if has("暫離", "沒有動作", "已離開遊戲", "即可回來") and any(match(i["text"], "接受") for i in items):
         return "afk"
+    # 出發前的「升級／難度」視窗（有「前往野外」）：由城鎮流程處理。
+    # 11/30 改版後這個視窗多了「你的裝備分數」「怪物死亡時…」這些字，不擋掉會被當成遠征選關或結算畫面
+    if has("前往野外"):
+        return None
     # 遠征隊長的關卡選擇視窗
     if is_expedition(items):
         return "expedition"
@@ -2509,6 +2519,7 @@ def report_game_end(cfg):
                "hp_min_pct": GAME.get("hp_min_pct"), "char_lv": GAME.get("char_lv"),
                "slow": bool(GAME.get("slow_logged")), "bells": GAME.get("bell_count", 0),
                "mode": GAME.get("field_mode"), "speed": GAME.get("field_speed"),
+               "mods": GAME.get("field_mods") or [],
                "bosses": [dict(b) for b in GAME.get("boss_log", [])]}
         path = _rep.record(LOG_DIR, rec, cfg["move"].get("boss_times"))
         wb = _rep.worst_boss(rec)
@@ -3572,7 +3583,11 @@ def town_ocr(frame, rect, cfg, inp, tst):
         if set_field_options(frame, items, rect, tc, inp, tst):
             tst["cooldown_until"] = time.time() + 0.5
             return "acted"
+        if set_modifiers(frame, items, rect, tc, inp, tst):
+            tst["cooldown_until"] = time.time() + 0.6
+            return "acted"
         f_mode, f_speed = field_summary(field_options(frame, items, rect))
+        f_mods = find_modifiers(frame, items, rect)
         # 難度視窗：先照設定調滑桿，下一輪再按前往野外
         if tc.get("difficulty", "keep") in ("min", "max") and \
                 time.time() - tst.get("diff_set_t", 0) > 20 and find_sliders(frame, items, ox, oy):
@@ -3586,9 +3601,13 @@ def town_ocr(frame, rect, cfg, inp, tst):
                     maxlv_logged=False, hold_logged=False, bell_ep=None, bells_done=[], bell_count=0,
                     late_logged=False, focused=set(), focus_off=False, deity_clicks=0, deity_off_until=0,
                     chest_pick=None, resume_n=0, field_mode=f_mode, field_speed=f_speed)
-        log("進入戰鬥" + (f"（{'、'.join(x for x in (f_mode and '模式 ' + f_mode, f_speed and f'速度 x{f_speed}') if x)}）"
-                        if f_mode or f_speed else ""))
+        mods_s = ("加強選項 " + "、".join(r["name"] or "？" for r in f_mods if r["on"])) if any(r["on"] for r in f_mods) \
+            else ("加強選項都沒勾" if f_mods else None)
+        parts = [x for x in (f_mode and "模式 " + f_mode, f_speed and f"速度 x{f_speed}", mods_s) if x]
+        log("進入戰鬥" + (f"（{'、'.join(parts)}）" if parts else ""))
+        GAME["field_mods"] = [r["name"] or "？" for r in f_mods if r["on"]]
         tst.pop("opt", None)
+        tst.pop("mods", None)
         return "acted"
 
     # 節慶活動視窗 → 開始遊戲（先用按鈕外觀找，再用文字，最後用固定位置）
@@ -4719,6 +4738,152 @@ def field_options(frame, items, rect):
             x = found.get(name, x0 + gaps[name] * k)
             out[key][name] = (x, lab["cy"], selected(x, lab["cy"]))
     return out
+
+
+def find_modifiers(frame, items, rect):
+    """遠征「難度」視窗下面打勾的加強選項（更強的首領、復仇、薩滿圖騰…，每一關不一定一樣）。
+    回傳 [{"name": 名稱, "x": 勾選框 x, "y": 勾選框 y, "on": 有沒有打勾}]，由上到下；這個視窗沒有就回傳 []。
+    每個選項是一行藍色的名稱＋下面一行灰色的說明，勾選框在名稱左邊。名稱有時候讀不到 → 從說明那一行往上推"""
+    ox, oy = rect[0], rect[1]
+    go = next((i for i in items if norm("前往野外") in i["n"]), None)
+    if go is None:
+        return []
+    cancel = next((i for i in items if i["n"] == norm("取消") and abs(i["cy"] - go["cy"]) < go["h"]
+                   and i["cx"] < go["cx"]), None)
+    k = min(1.6, max(0.7, (go["cx"] - cancel["cx"]) / 114.0)) if cancel else 1.0
+    labs = [i for i in items if i["n"] in (norm("升級"), norm("模式")) and i["cx"] < go["cx"] - 250 * k
+            and i["cy"] < go["cy"] - go["h"]]
+    if not labs:
+        return []
+    lab = max(labs, key=lambda i: i["cy"])          # 最下面那一列標題（升級）；勾選的選項都在它下面
+    left = min(i["x"] for i in labs)
+
+    def blueness(i):
+        roi = frame[int(i["y"] - oy):int(i["y"] - oy + i["h"]), int(i["x"] - ox):int(i["x"] - ox + i["w"])]
+        px = roi.reshape(-1, 3).astype(np.int32)
+        px = px[px.sum(axis=1) < 480]               # 只看字（深色）
+        return float((px[:, 0] - px[:, 2]).mean()) if len(px) > 10 else 0.0
+
+    txt = [i for i in items if left + 30 * k <= i["x"] <= left + 62 * k
+           and lab["cy"] + 25 * k < i["cy"] < go["cy"] - 40 * k]
+    rows = []
+    for i in sorted(txt, key=lambda i: i["cy"]):
+        if blueness(i) > 65:                        # 藍色 = 名稱
+            rows.append({"name": i["text"].strip(), "y": i["cy"] + 2 * k, "desc": ""})
+    for i in sorted(txt, key=lambda i: i["cy"]):
+        if blueness(i) > 65:
+            continue
+        y = i["cy"] - 23 * k                        # 灰色 = 說明，名稱在它上面一行
+        near = next((r for r in rows if abs(r["y"] - y) < 14 * k), None)
+        if near is not None:
+            near["desc"] = near["desc"] or i["text"]
+            continue
+        x0, x1 = int(i["x"] - ox - 6), int(i["x"] - ox + 300 * k)
+        y0, y1 = int(y - oy - 15 * k), int(y - oy + 13 * k)
+        name = ""
+        try:
+            got = ocr(frame[max(0, y0):y1, max(0, x0):x1], ox + x0, oy + y0, scale=2.0, min_score=0.3)
+            name = max(got, key=lambda g: g["w"])["text"].strip() if got else ""
+        except Exception:
+            pass
+        rows.append({"name": name, "y": y, "desc": i["text"]})
+    rows.sort(key=lambda r: r["y"])
+    for r in rows:
+        r["name"] = mod_name(r["name"])
+        if r["name"] not in KNOWN_MODS:             # 名稱讀不到或不認得 → 看說明像哪一個
+            dn = norm(r.get("desc", ""))
+            hit = [kn for kn, hints in MOD_DESC_HINTS.items() if any(norm(h) in dn for h in hints)]
+            if len(hit) == 1 and all(o["name"] != hit[0] for o in rows):
+                r["name"] = hit[0]
+    bx = left + 14 * k
+    for r in rows:
+        x0, y0 = int(bx - ox - 8 * k), int(r["y"] - oy - 8 * k)
+        px = frame[max(0, y0):int(y0 + 16 * k), max(0, x0):int(x0 + 16 * k)].reshape(-1, 3).astype(np.int32)
+        # 打勾的框是實心藍色（滑鼠停在上面會深一點），沒打勾的是白底
+        r["on"] = len(px) > 0 and float(((px[:, 0] - px[:, 2] > 40) & (px[:, 0] > 110)).mean()) > 0.4
+        r["x"] = bx
+    return rows
+
+
+KNOWN_MODS = ["更強的首領", "復仇", "薩滿圖騰", "薩滿施法者"]     # 目前看過的加強選項（別的關卡可能有別的，一樣會處理）
+_MOD_T2S = str.maketrans("圖騰薩滿領強復頭傷擊靈獸護龍術師軍團襲霧電風鬥戰殺獵隊長衛礦鐵連環傳說聖遺飛彈處審終極詛",
+                         "图腾萨满领强复头伤击灵兽护龙术师军团袭雾电风斗战杀猎队长卫矿铁连环传说圣遗飞弹处审终极诅")
+
+
+# 名稱讀不到時，用下面那行說明裡的字認（說明比較長，通常讀得到）
+MOD_DESC_HINTS = {"更強的首領": ("更多生命", "新攻", "频繁施放", "頻繁施放"), "復仇": ("怪物死亡", "治療", "治疗"),
+                  "薩滿圖騰": ("每10秒", "强化所有", "強化所有"), "薩滿施法者": ("不停", "對你施放", "对你施放")}
+
+
+def _mod_norm(t):
+    """文字辨識有時給繁體、有時給簡體（「薩满」），比對前統一"""
+    return norm(t).translate(_MOD_T2S)
+
+
+def mod_name(raw):
+    """讀到的名稱 → 已知的加強選項名稱（讀錯一兩個字也對得上）；不認得就照讀到的字"""
+    import difflib
+    n = _mod_norm(raw)
+    if not n:
+        return raw
+    sc = sorted(((1.0 if _mod_norm(kn) in n else difflib.SequenceMatcher(None, n, _mod_norm(kn)).ratio(), kn)
+                 for kn in KNOWN_MODS), reverse=True)
+    if sc[0][0] >= 0.5 and sc[0][0] - sc[1][0] >= 0.15:
+        return sc[0][1]
+    return raw
+
+
+def _mod_match(name, kw):
+    """加強選項的名稱（可能讀錯一個字，例如「薩滿圖騰」讀成「满固腾」）像不像使用者寫的關鍵字"""
+    import difflib
+    n, k = _mod_norm(name), _mod_norm(kw)
+    if not n or not k:
+        return False
+    if k in n:
+        return True
+    if len(k) < 2:
+        return False
+    L = len(k)
+    return max(difflib.SequenceMatcher(None, n[i:i + L], k).ratio() for i in range(0, max(1, len(n) - L + 1))) >= 0.6
+
+
+def set_modifiers(frame, items, rect, tc, inp, tst):
+    """照設定把加強選項打勾／取消。有點了東西回傳 True（下一輪重新讀畫面確認）"""
+    how = tc.get("modifiers", "keep")
+    if how not in ("all", "none", "custom"):
+        return False
+    rows = find_modifiers(frame, items, rect)
+    if not rows:
+        return False
+    st = tst.get("mods")
+    if st is None or time.time() - st["t"] > 25:
+        st = tst["mods"] = {"t": time.time(), "n": 0}
+    keys = [x for x in (tc.get("modifier_names") or []) if _mod_norm(x)]
+    todo = []
+    for r in rows:
+        if how == "custom":
+            if not r["name"]:
+                continue                            # 名稱讀不到 → 不知道是哪一個，不動它
+            want = any(_mod_match(r["name"], kk) for kk in keys)
+        else:
+            want = how == "all"
+        if want != r["on"]:
+            todo.append((r, want))
+    if not todo:
+        return False
+    if st["n"] >= 2:
+        if st["n"] == 2:
+            st["n"] = 3
+            log("加強選項點了 2 輪還是沒對上 → 照目前的選項出發："
+                + "、".join(f"{r['name'] or '？'}{'✓' if r['on'] else '✗'}" for r in rows))
+        return False
+    st["n"] += 1
+    log("加強選項 → " + "；".join(f"{'打勾' if w else '取消'}「{r['name'] or '（名稱讀不到）'}」" for r, w in todo))
+    for r, _ in todo:
+        time.sleep(random.uniform(0.25, 0.5))
+        inp.click_item({"text": r["name"] or "加強選項", "x": r["x"] - 6, "y": r["y"] - 6, "w": 12, "h": 12},
+                       "加強選項")
+    return True
 
 
 def set_field_options(frame, items, rect, tc, inp, tst):

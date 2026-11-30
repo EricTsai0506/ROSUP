@@ -20,6 +20,7 @@ import updater
 
 # 沒有線上更新的版本：程式資料夾裡有 no_update.flag 這個檔案
 NO_UPDATE = os.path.exists(os.path.join(rb.BASE_DIR, "no_update.flag"))
+import re
 import licensing
 import support
 licensing.APP_VERSION = getattr(rb, "VERSION", "")
@@ -215,6 +216,8 @@ class App:
         c["town"]["field_mode"] = next((k for k, v in self.FMODE_CHOICES.items() if v == self.v_fmode.get()),
                                        "keep")
         c["town"]["field_speed"] = next((k for k, v in self.FSPEED_CHOICES.items() if v == self.v_fspeed.get()), 0)
+        c["town"]["modifiers"] = next((k for k, v in self.MODS_CHOICES.items() if v == self.v_mods.get()), "keep")
+        c["town"]["modifier_names"] = [x.strip() for x in re.split(r"[、,，;；\s]+", self.v_mod_names.get()) if x.strip()]
         for k in ("afk", "login", "charselect"):
             c.setdefault(k, dict(rb.DEFAULT_CONFIG[k]))["enabled"] = self.v_login.get()
         c["charselect"]["slot"] = int(self.v_slot.get())
@@ -379,6 +382,18 @@ class App:
         ttk.Combobox(of, textvariable=self.v_fspeed, values=list(self.FSPEED_CHOICES.values()),
                      state="readonly", width=7).pack(side="left", padx=6)
         ttk.Label(of, text="出發前視窗的「模式」「速度」；x2、x3 反應時間變短，比較容易漏躲",
+                  foreground="#666").pack(side="left", padx=6)
+        # 遠征難度視窗下面打勾的加強選項（更強的首領、復仇、薩滿圖騰…；遊戲 11/30 新增）
+        self.MODS_CHOICES = {"keep": "不調整", "all": "全部打勾", "none": "全部不打勾", "custom": "只打勾右邊寫的"}
+        self.v_mods = tk.StringVar(value=self.MODS_CHOICES["keep"])
+        self.v_mod_names = tk.StringVar(value="")
+        mf2 = ttk.Frame(sf)
+        mf2.grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Label(mf2, text="加強選項").pack(side="left")
+        ttk.Combobox(mf2, textvariable=self.v_mods, values=list(self.MODS_CHOICES.values()),
+                     state="readonly", width=14).pack(side="left", padx=6)
+        ttk.Entry(mf2, textvariable=self.v_mod_names, width=24).pack(side="left")
+        ttk.Label(mf2, text="遠征難度視窗的打勾選項。例：首領、復仇",
                   foreground="#666").pack(side="left", padx=6)
         keep = {lg, uf, mf, ef, af, sf, dodge_cb, rsf, pff}   # 精簡介面時基本頁只留這幾區（加上頭目閃避）
         rf = ttk.Frame(f1)
@@ -604,6 +619,8 @@ class App:
             self.v_stage.set(self.STAGE_CHOICES[0])
         self.v_diff.set(self.DIFF_CHOICES.get(c["town"].get("difficulty", "keep"), self.DIFF_CHOICES["keep"]))
         self.v_fmode.set(self.FMODE_CHOICES.get(c["town"].get("field_mode", "keep"), self.FMODE_CHOICES["keep"]))
+        self.v_mods.set(self.MODS_CHOICES.get(c["town"].get("modifiers", "keep"), self.MODS_CHOICES["keep"]))
+        self.v_mod_names.set("、".join(str(x) for x in (c["town"].get("modifier_names") or [])))
         try:
             self.v_fspeed.set(self.FSPEED_CHOICES.get(int(c["town"].get("field_speed", 0) or 0), self.FSPEED_CHOICES[0]))
         except (TypeError, ValueError):
