@@ -118,7 +118,7 @@ def _new_mss():
     return mss.MSS() if hasattr(mss, "MSS") else mss.mss()
 
 
-VERSION = "1.6.17"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
+VERSION = "1.6.18"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
 FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "bot_config.json")
@@ -4801,7 +4801,8 @@ def field_options(frame, items, rect):
 def find_modifiers(frame, items, rect):
     """遠征「難度」視窗下面打勾的加強選項（更強的首領、復仇、薩滿圖騰…，每一關不一定一樣）。
     回傳 [{"name": 名稱, "x": 勾選框 x, "y": 勾選框 y, "on": 有沒有打勾}]，由上到下；這個視窗沒有就回傳 []。
-    每個選項是一行藍色的名稱＋下面一行灰色的說明，勾選框在名稱左邊。名稱有時候讀不到 → 從說明那一行往上推"""
+    每個選項是一行短短的名稱＋下面一行（或兩行）說明，勾選框在名稱左邊；打勾的名稱是藍色、沒打勾的不是，
+    所以不能用顏色分。名稱有時候讀不到 → 從說明那一行往上推"""
     ox, oy = rect[0], rect[1]
     go = next((i for i in items if norm("前往野外") in i["n"]), None)
     if go is None:
@@ -4816,39 +4817,40 @@ def find_modifiers(frame, items, rect):
     lab = max(labs, key=lambda i: i["cy"])          # 最下面那一列標題（升級）；勾選的選項都在它下面
     left = min(i["x"] for i in labs)
 
-    def blueness(i):
-        roi = frame[int(i["y"] - oy):int(i["y"] - oy + i["h"]), int(i["x"] - ox):int(i["x"] - ox + i["w"])]
-        px = roi.reshape(-1, 3).astype(np.int32)
-        px = px[px.sum(axis=1) < 480]               # 只看字（深色）
-        return float((px[:, 0] - px[:, 2]).mean()) if len(px) > 10 else 0.0
-
     txt = [i for i in items if left + 30 * k <= i["x"] <= left + 62 * k
            and lab["cy"] + 25 * k < i["cy"] < go["cy"] - 40 * k]
-    rows = []
-    for i in sorted(txt, key=lambda i: i["cy"]):
-        if blueness(i) > 65:                        # 藍色 = 名稱
-            rows.append({"name": i["text"].strip(), "y": i["cy"] + 2 * k, "desc": ""})
-    for i in sorted(txt, key=lambda i: i["cy"]):
-        if blueness(i) > 65:
+
+    def is_desc(i):
+        # 名稱很短（復仇、薩滿圖騰…），說明是一整句。不看顏色：沒打勾的選項名稱不是藍色的
+        # （以前用「藍色 = 名稱」來分，沒打勾的名稱被當成說明 → 有的選項整個沒看到，全部打勾只勾到一部分）
+        return len(norm(i["text"])) >= 8 or "。" in i["text"] or i["w"] > 170 * k
+
+    rows = [{"name": i["text"].strip(), "y": i["cy"] + 2 * k, "desc": ""}
+            for i in sorted(txt, key=lambda i: i["cy"]) if not is_desc(i)]
+    descs = sorted((i for i in txt if is_desc(i)), key=lambda i: i["cy"])
+    for i in descs:
+        # 說明在名稱下面一行（差 25 像素左右）
+        near = [r for r in rows if 12 * k < i["cy"] - r["y"] < 36 * k]
+        if near:
+            r = min(near, key=lambda r: i["cy"] - r["y"])
+            r["desc"] = r["desc"] or i["text"]
             continue
-        y = i["cy"] - 23 * k                        # 灰色 = 說明，名稱在它上面一行
-        near = next((r for r in rows if abs(r["y"] - y) < 14 * k), None)
-        if near is not None:
-            near["desc"] = near["desc"] or i["text"]
+        # 說明有兩行的時候，第二行的上面是第一行說明，不是另一個選項
+        if any(j is not i and 8 * k < i["cy"] - j["cy"] < 30 * k for j in descs):
             continue
-        # 說明有兩行的時候，第二行的「上面一行」是第一行說明，不是另一個選項
-        # （以前會多算出一個假的選項，去點它反而把真的那個勾勾點掉）
-        if any(j is not i and blueness(j) <= 65 and abs(j["cy"] - y) < 10 * k for j in txt):
-            continue
+        # 上面應該有名稱但沒讀到（字比較花的名稱常這樣）→ 把那一小塊放大再讀一次
+        y = i["cy"] - 24 * k
         x0, x1 = int(i["x"] - ox - 6), int(i["x"] - ox + 300 * k)
-        y0, y1 = int(y - oy - 15 * k), int(y - oy + 13 * k)
+        y0, y1 = int(y - oy - 14 * k), int(y - oy + 12 * k)
         name = ""
         try:
             got = ocr(frame[max(0, y0):y1, max(0, x0):x1], ox + x0, oy + y0, scale=2.0, min_score=0.3)
             name = max(got, key=lambda g: g["w"])["text"].strip() if got else ""
         except Exception:
             pass
-        if len(norm(name)) > 9 or "。" in name:      # 讀到的是一整句說明，不是名稱 → 不算一個選項
+        if len(norm(name)) >= 8 or "。" in name:     # 讀到的是一整句說明，不是名稱
+            name = ""
+        if y < lab["cy"] + 30 * k:                   # 推出來的位置已經跑到上面那一列（升級）去了 → 不是選項
             continue
         rows.append({"name": name, "y": y, "desc": i["text"], "guess": True})
     rows.sort(key=lambda r: r["y"])
@@ -4868,9 +4870,32 @@ def find_modifiers(frame, items, rect):
         r["x"] = bx
         # 從說明往上推出來、名稱又認不得的：那個位置要真的有勾選框（藍色實心，或亮底的方框）才算
         if r.get("guess") and r["name"] not in KNOWN_MODS and not r["on"]:
-            dark_ = float((px.min(axis=1) < 200).mean()) if len(px) else 0.0     # 方框的邊線
-            r["drop"] = not (len(px) > 0 and float((px.min(axis=1) > 215).mean()) > 0.45 and 0.06 <= dark_ <= 0.5)
+            r["drop"] = not _empty_box(frame, bx - ox, r["y"] - oy, k)
     return [r for r in rows if not r.get("drop")]
+
+
+def _empty_box(frame, cx, cy, k):
+    """(cx, cy) 是不是一個沒打勾的勾選框：中間是亮的、四周有一圈方框的邊線（至少三邊是直的一條線）"""
+    r = int(round(15 * k))
+    x0, y0 = int(cx) - r, int(cy) - r
+    if x0 < 0 or y0 < 0:
+        return False
+    g = frame[y0:y0 + 2 * r + 1, x0:x0 + 2 * r + 1].min(axis=2).astype(np.int32)
+    if g.shape != (2 * r + 1, 2 * r + 1):
+        return False
+    c = int(round(5 * k))
+    if float(g[r - c:r + c + 1, r - c:r + c + 1].mean()) < 215:
+        return False
+    half = int(round(7 * k))
+    sides = 0
+    for horiz in (True, False):
+        for sign in (-1, 1):
+            best = 0.0
+            for d in range(int(round(8 * k)), int(round(14 * k)) + 1):
+                line = g[r + sign * d, r - half:r + half + 1] if horiz else g[r - half:r + half + 1, r + sign * d]
+                best = max(best, float((line < 205).mean()))
+            sides += best >= 0.7
+    return sides >= 3
 
 
 KNOWN_MODS = ["更強的首領", "復仇", "薩滿圖騰", "薩滿施法者"]     # 目前看過的加強選項（別的關卡可能有別的，一樣會處理）
@@ -4926,6 +4951,16 @@ def set_modifiers(frame, items, rect, tc, inp, tst):
     st = tst.get("mods")
     if st is None or time.time() - st["t"] > 25:
         st = tst["mods"] = {"t": time.time(), "n": 0}
+    if not GAME.get("mods_shot"):
+        # 每次啟動存一張這個視窗的畫面（固定檔名 logs\\mods_dialog.jpg），勾選有問題的時候才有東西可以查
+        GAME["mods_shot"] = True
+        try:
+            ok_, buf_ = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            if ok_:
+                os.makedirs(LOG_DIR, exist_ok=True)
+                buf_.tofile(os.path.join(LOG_DIR, "mods_dialog.jpg"))
+        except Exception:
+            pass
     keys = [x for x in (tc.get("modifier_names") or []) if _mod_norm(x)]
     todo = []
     for r in rows:
@@ -4944,10 +4979,10 @@ def set_modifiers(frame, items, rect, tc, inp, tst):
             st["n"] = 3
             log("加強選項點了 2 輪還是沒對上 → 照目前的選項出發："
                 + "、".join(f"{r['name'] or '？'}{'✓' if r['on'] else '✗'}" for r in rows))
-            try:        # 存一張這個視窗的畫面（固定檔名，不會被其他截圖擠掉），方便之後找原因
+            try:        # 對不上的那一張另外存（固定檔名），方便之後找原因
                 ok_, buf_ = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
                 if ok_:
-                    buf_.tofile(os.path.join(LOG_DIR, "mods_dialog.jpg"))
+                    buf_.tofile(os.path.join(LOG_DIR, "mods_dialog_fail.jpg"))
             except Exception:
                 pass
         return False
