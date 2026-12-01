@@ -98,11 +98,43 @@ def lantern_mask(hsv, past=None, center=None):
 
 def _redness(frame):
     """縮小後每格的「偏紅程度」R-(G+B)/2，和色相、飽和度"""
+    red, _purp, hsv = _colors(frame)
+    return red, hsv
+
+
+def _colors(frame):
+    """縮小後每格的「偏紅程度」R-(G+B)/2、「偏紫程度」(R+B)/2-G，和色相、飽和度"""
     small = cv2.resize(frame, (frame.shape[1] // DS, frame.shape[0] // DS), interpolation=cv2.INTER_AREA)
     b, g, r = [small[:, :, i].astype(np.int16) for i in range(3)]
     red = r - (g + b) // 2
+    purp = (r + b) // 2 - g
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
-    return red, hsv
+    return red, purp, hsv
+
+
+def fill_rings(strong, pd, valid):
+    """紫色圓圈預警只有外框和中間一圈是明顯的紫色，圈內是很淡的半透明 → 把「被紫色框住、裡面也稍微偏紫」的洞補滿。
+    整片斜線交叉成格子時，格子中間是原本的地面（沒有變紫）→ 不補，那裡是安全的空格"""
+    m = cv2.morphologyEx(strong, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    H, W = m.shape
+    cs, hier = cv2.findContours(m, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hier is None:
+        return m
+    out = m.copy()
+    for i, c in enumerate(cs):
+        if hier[0][i][3] < 0:               # 外輪廓，不是洞
+            continue
+        a = cv2.contourArea(c)
+        if a < RING_MIN_HOLE or a > 0.3 * H * W:
+            continue
+        hole = np.zeros((H, W), np.uint8)
+        cv2.drawContours(hole, cs, i, 1, -1)
+        sel = (hole > 0) & (m == 0) & valid
+        if sel.sum() < 0.5 * a:
+            continue
+        if float(np.median(pd[sel])) >= RING_FILL:
+            out |= hole
+    return out
 
 
 GLOW_R = 34           # 燈籠光暈半徑（縮小後格數）
@@ -112,6 +144,12 @@ ARENA_IN, ARENA_EDGE = 0.35, 0.8   # 圍牆場地：離中央超過 35% 開始�
 ARENA_PULL = 2.8
 SENS_RING, SENS_NEAR, SENS_CLEAR = 0.10, 0.045, 1.6   # 單挑時的判斷：周圍一圈、附近（2 倍半徑）、閃避時多留的距離
 GRASS_RED = 35        # 草地上的紅色預警（偏橘）：要比原本的地面紅這麼多
+# 紫色預警（加強選項「薩滿施法者／薩滿圖騰」放的整排斜線、圓圈，還有 MVP 的紫色扇形）
+NEW_PURPLE = 14       # 跟幾秒前同一塊地面比，偏紫多這麼多 → 新出現的紫色預警
+RING_FILL = 4         # 圓圈裡面（半透明）至少要偏紫這麼多才算圈內
+RING_MIN_HOLE = 60    # 被紫色框住的洞至少這麼大（縮小後格數）才補
+GAP_R, GAP_FAR, GAP_GAIN = 0.6, 150, 60   # 空隙用的小安全圈（比例）；安全點比這個遠才改找空隙；空隙至少要近這麼多才用
+PURPLE_MIN = 150      # 畫面上的紫色預警至少這麼多格（縮小後）才算「現在有紫色預警」
 
 
 class BossDodge:
@@ -127,19 +165,25 @@ class BossDodge:
         self.sens = False
         # 走不通的方向（被樹、岩石、斷崖擋住）：[(方向, 到什麼時候為止)]
         self.blocked = []
+        # 紫色預警（薩滿）：最後一次看到的時間、目前的範圍（縮小後 0/1）
+        self.purple_on = True
+        self.purple_t = 0.0
+        self.purple = None
 
     def _new_red(self, frame, now, world, lc=None):
         """跟前幾秒「同一塊地面」比較，新變紅的地方（紅色預警剛畫出來）。
         燈籠、紅地板一直都是紅的，不會算進去。world = 角色在地圖上的位置（像素，鏡頭位移累計）"""
-        red, hsv = _redness(frame)
+        red, purp, hsv = _colors(frame)
+        self._pm = None
         core = lantern_core(hsv)
         gray = hsv[:, :, 2]
         H, W = red.shape
         base = None
+        pbase = None
         pcore = None
         if world is not None:
             self._crowd(gray, now, world, lc)
-            for t, r0, w0, c0, _g in self.hist:
+            for t, r0, w0, c0, _g, p0 in self.hist:
                 if not (0.35 <= now - t <= HIST_SEC):
                     continue
                 # 同一塊地面：現在畫面 p ↔ 過去畫面 p + (world_now - world_then)
@@ -152,11 +196,14 @@ class BossDodge:
                 xs0, xs1 = max(0, -sx), min(W, W - sx)
                 al[ys0:ys1, xs0:xs1] = r0[ys0 + sy:ys1 + sy, xs0 + sx:xs1 + sx]
                 base = al if base is None else np.minimum(base, al)
+                ap = np.full_like(p0, 999)
+                ap[ys0:ys1, xs0:xs1] = p0[ys0 + sy:ys1 + sy, xs0 + sx:xs1 + sx]
+                pbase = ap if pbase is None else np.minimum(pbase, ap)
                 ac = np.zeros_like(c0)
                 ac[ys0:ys1, xs0:xs1] = c0[ys0 + sy:ys1 + sy, xs0 + sx:xs1 + sx]
                 pcore = ac if pcore is None else np.maximum(pcore, ac)
             if not self.hist or now - self.hist[-1][0] >= 0.15:
-                self.hist.append((now, red, world, core, gray))
+                self.hist.append((now, red, world, core, gray, purp))
             self.hist = [h for h in self.hist if now - h[0] <= HIST_SEC + 0.5]
         if base is None:
             return np.zeros_like(red, dtype=np.uint8)
@@ -176,7 +223,18 @@ class BossDodge:
             pcore = cv2.dilate(pcore, np.ones((3, 3), np.uint8))
         cen = (lc[0] / DS, lc[1] / DS) if lc is not None else (W / 2, H / 2)
         m &= lantern_mask(hsv, pcore, cen) == 0     # 燈籠的光會忽明忽暗，不算
-        return m.astype(np.uint8)
+        m = m.astype(np.uint8)
+        if self.purple_on and pbase is not None:
+            # 紫色預警：藍多、紅次之、綠最少（色相 121~156）。自己的閃電是藍白色（綠比紅多）、傷害數字是橘紅色，都不會算進來
+            pd = purp - pbase
+            if valid.any():
+                pd = pd - int(np.median(pd[valid]))
+            strong = ((pd >= NEW_PURPLE) & (h >= 121) & (h <= 156) & (sat >= 28) & (v >= 55) & valid).astype(np.uint8)
+            if int(strong.sum()) >= 40:
+                pm = fill_rings(strong, pd, valid)
+                self._pm = pm
+                m |= pm
+        return m
 
     def _crowd(self, gray, now, world, lc):
         """怪物多不多：跟 0.25~0.8 秒前同一塊地面比，有東西在動的地方（怪物走動、打中怪的特效）。
@@ -240,7 +298,17 @@ class BossDodge:
         m = danger_mask(frame, extra=self._new_red(frame, now, world, lc))
         self.mask = m
         self.mask_t = now
+        pm = getattr(self, "_pm", None)
+        self.purple = (m & pm) if pm is not None else None      # 太小的紫色塊（怪物、特效）已經被濾掉
+        if self.purple is not None and int(self.purple.sum()) >= PURPLE_MIN:
+            self.purple_t = now
         return self.mask
+
+    def purple_near(self, lc, rad=120):
+        """角色附近的預警是不是紫色的（薩滿的範圍技）"""
+        if self.purple is None:
+            return False
+        return _disk_hit(self.purple, lc[0] / DS, lc[1] / DS, rad / DS) > 0.04
 
     def danger_frac(self):
         return float(self.mask.mean()) if self.mask is not None else 0.0
@@ -285,8 +353,14 @@ class BossDodge:
         cx, cy = lc[0] / DS, lc[1] / DS
         axis = self._axis(lc) if self.sens else None
         best = None
-        # 單挑時先找「離預警有一段距離」的安全點（預警畫的範圍常比實際打到的小一點）；找不到再照平常的標準
-        for r in ((CHAR_R * SENS_CLEAR / DS, CHAR_R / DS) if self.sens else (CHAR_R / DS,)):
+        # 單挑時先找「離預警有一段距離」的安全點（預警畫的範圍常比實際打到的小一點）；找不到再照平常的標準。
+        # 最後再用小一點的安全圈找一次：整排斜線、交叉成格子的預警，空隙只比角色寬一點，
+        # 照平常的標準會找不到（或要跑很遠才有），其實站到最近的空隙正中間就躲得掉
+        radii = [CHAR_R * SENS_CLEAR / DS, CHAR_R / DS] if self.sens else [CHAR_R / DS]
+        radii.append(CHAR_R * GAP_R / DS)
+        for ri, r in enumerate(radii):
+            small = ri == len(radii) - 1
+            found = None
             for k in range(DIRS):
                 a = 2 * math.pi * k / DIRS
                 dx, dy = math.cos(a), math.sin(a)
@@ -304,10 +378,12 @@ class BossDodge:
                             score += 45 * abs(dx * axis[0] + dy * axis[1])
                         if wall_ok is not None and not wall_ok((dx, dy), dist):
                             score += 400
-                        if best is None or score < best[0]:
-                            best = (score, (dx, dy), dist)
+                        if found is None or score < found[0]:
+                            found = (score, (dx, dy), dist)
                         break
-            if best is not None:
+            if found is not None and (best is None or not small or found[2] <= best[2] - GAP_GAIN):
+                best = found
+            if best is not None and best[2] <= GAP_FAR:
                 break
         if best is None:
             return None

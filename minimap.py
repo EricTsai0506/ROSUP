@@ -20,6 +20,11 @@ import numpy as np
 LOOK = 7.0           # 往前檢查幾個小地圖像素（約 10 格地圖）
 DEFAULT_SCALE = 20.0  # 還沒量到之前：畫面上幾個像素 ≈ 小地圖 1 個像素
 MAGNET_NEAR = 30.0    # 磁鐵在這個距離內（小地圖像素，約 2～3 個畫面）就先去撿
+PORTRAIT_R = 0.088    # 圓形大頭照（薩滿圖騰／施法者）的半徑 ÷ 小地圖寬
+HUNT_NEAR = 6.0       # 離大頭照這麼近（小地圖像素，約 120 畫面像素）就算到了 → 在旁邊繞著打
+HUNT_RING = 3.5       # 繞的時候離它多遠
+HUNT_STALL = 10.0     # 這麼多秒都沒有更接近 → 走不過去，先跳過
+HUNT_GIVEUP = 30.0    # 在旁邊打了這麼多秒圖示還在 → 先去別的地方，等一下再回來
 
 
 # ---------------------------------------------------------------------
@@ -134,6 +139,51 @@ _BIN_HSV = cv2.cvtColor(_BIN_BGR.reshape(-1, 1, 3), cv2.COLOR_BGR2HSV).reshape(-
 # 一看就知道不能走的顏色：接近全黑（地圖外、懸崖）、藍色（水、藍綠色的牆）
 _PRIOR = (_BIN_HSV[:, 2] < 38) | ((_BIN_HSV[:, 0] >= 88) & (_BIN_HSV[:, 0] <= 128)
                                   & (_BIN_HSV[:, 1] >= 70) & (_BIN_HSV[:, 2] >= 50))
+
+
+def find_portraits(mm):
+    """小地圖上的圓形大頭照：白底、淡紫色外框，裡面是圖騰（深色石像）或施法者（拿法杖的人）。
+    加強選項「薩滿圖騰／薩滿施法者」出現時遊戲會提示「找到並擊倒它」，位置就是用這個標的。
+    回傳 [(x, y, 半徑, 種類), ...]，種類 = "totem"（圖騰）或 "caster"（施法者）"""
+    H, W = mm.shape[:2]
+    hsv = cv2.cvtColor(mm, cv2.COLOR_BGR2HSV)
+    h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    lav = ((h >= 120) & (h <= 152) & (s >= 22) & (s <= 140) & (v >= 130)).astype(np.uint8)
+    ys, xs = np.nonzero(lav)
+    if len(xs) < 40 or len(xs) > 0.2 * H * W:      # 太少 = 沒有；太多 = 這張地圖的地板本身就是這個顏色，分不出來
+        return []
+    white = ((s < 40) & (v > 215)).astype(np.uint8)
+    r0 = W * PORTRAIT_R
+    # 外框上的每一點都投票給「離它一個半徑」的位置 → 票最多的地方是圓心
+    acc = np.zeros((H, W), np.float32)
+    for rr in (r0 - 1.0, r0 + 1.0):
+        for a in np.linspace(0, 2 * math.pi, 24, endpoint=False):
+            cx = np.round(xs + rr * math.cos(a)).astype(np.int32)
+            cy = np.round(ys + rr * math.sin(a)).astype(np.int32)
+            ok = (cx >= 0) & (cx < W) & (cy >= 0) & (cy < H)
+            acc += np.bincount(cy[ok] * W + cx[ok], minlength=H * W).reshape(H, W)
+    acc = cv2.GaussianBlur(acc, (5, 5), 0)
+    yy, xx = np.ogrid[:H, :W]
+    ang = np.linspace(0, 2 * math.pi, 48, endpoint=False)
+    out = []
+    for _ in range(6):
+        _mn, _mx, _l, (x, y) = cv2.minMaxLoc(acc)
+        hit = 0
+        for a in ang:       # 驗證：外框一圈有多少是淡紫色
+            for rr in (r0 - 2.5, r0 - 1.5, r0 - 0.5, r0 + 0.5, r0 + 1.5):
+                px, py = int(round(x + rr * math.cos(a))), int(round(y + rr * math.sin(a)))
+                if 0 <= px < W and 0 <= py < H and lav[py, px]:
+                    hit += 1
+                    break
+        ring = hit / float(len(ang))
+        inner = (xx - x) ** 2 + (yy - y) ** 2 <= (r0 - 3) ** 2
+        wf = float(white[inner].mean()) if inner.any() else 0.0
+        if ring >= 0.62 and wf >= 0.15:
+            out.append((float(x), float(y), float(r0), "caster" if wf >= 0.36 else "totem"))
+        elif ring < 0.45:
+            break
+        cv2.circle(acc, (x, y), int(r0 * 0.9), 0, -1)
+    return out
 
 
 def _maxf3(a):
@@ -357,7 +407,13 @@ class MiniMap:
         self.banned = []            # (x, y, 到什麼時候) 走不到／撿不到的圖示，先跳過
         self.goal_log_t = 0.0
         self.save_t = time.time() + 90
-        self.stats = {"steer": 0, "reroute": 0, "unreach": 0, "goals": 0, "picked": 0}
+        self.stats = {"steer": 0, "reroute": 0, "unreach": 0, "goals": 0, "picked": 0,
+                      "shaman_seen": 0, "shaman_down": 0}
+        # 薩滿圖騰／施法者（小地圖上的圓形大頭照）
+        self.portraits, self.port_next = [], 0.0
+        self.hunt = None            # 正要去打的那一個
+        self.hunt_path, self.hunt_path_t = None, 0.0
+        self.hunt_ban = []          # (x, y, 到什麼時候) 走不過去／打不掉的，先跳過
         self.arena = None           # 圍牆裡面能走的範圍 (x0, y0, x1, y1)
         self.arena_obs, self.arena_next, self.arena_logged = [], 0.0, False
         # 頭目的王座：場地上緣中間一個不動的小紅點。紅點不見了 = 頭目離開王座、下場追人
@@ -484,6 +540,12 @@ class MiniMap:
             self.set_name(name)
         mm = frame[my:my + mh, mx:mx + mw]
         red, white, gold = _masks(mm)
+        if now >= self.port_next:
+            self.port_next = now + 0.4
+            try:
+                self.portraits = find_portraits(mm)
+            except Exception:
+                self.portraits = []
         self._find_icons(red, gold)
         if self.arena is not None:
             try:
@@ -515,6 +577,8 @@ class MiniMap:
             cover[max(0, y - 4):y + h + 5, max(0, x - 4):x + w + 5] = True
         if self.pos is not None and now - self.pos_t < 1.0:
             cv2.circle(cover.view(np.uint8), (int(self.pos[0]), int(self.pos[1])), 12, 1, -1)
+        for x, y, r, _k in self.portraits:      # 大頭照很大一顆，蓋住的地方不能當成地形（裡面的深色石像會被當成牆）
+            cv2.circle(cover.view(np.uint8), (int(round(x)), int(round(y))), int(r + 3), 1, -1)
 
         self.cover = cover
         if self.bg is None or self.bg.shape != mm.shape:
@@ -853,6 +917,10 @@ class MiniMap:
             if self.pos is not None and math.hypot(cx - self.pos[0], cy - self.pos[1]) < 8:
                 continue        # 自己的箭頭
             magnets.append((cx, cy))
+        if self.portraits:      # 大頭照裡面的顏色不是寶箱／磁鐵
+            inside = lambda p: any(math.hypot(p[0] - x, p[1] - y) <= r + 1 for x, y, r, _k in self.portraits)
+            chests = [p for p in chests if not inside(p)]
+            magnets = [p for p in magnets if not inside(p)]
         self.chest_pts, self.magnet_pts = chests, magnets
 
     def _is_banned(self, x, y, now):
@@ -962,6 +1030,92 @@ class MiniMap:
         if nd is None:
             return None
         return self.steer(nd, need=min(LOOK, math.hypot(wp[0] - px, wp[1] - py)))
+
+    def hunt_dir(self, now):
+        """小地圖上有薩滿圖騰／施法者（圓形大頭照）→ 往最近的一個走過去，到了就在旁邊繞著打
+        （技能會自己打附近的東西）。不打掉的話它會一直放紫色的範圍技，而且會越來越多隻。
+        回傳 (方向, 距離〔小地圖像素〕, 種類)；沒有目標回傳 None"""
+        if self.pos is None or now - self.pos_t > 1.0:
+            return None
+        px, py = self.pos
+        name = {"totem": "薩滿圖騰", "caster": "薩滿施法者"}
+        self.hunt_ban = [b for b in self.hunt_ban if b[2] > now]
+        cands = [p for p in self.portraits
+                 if not any(math.hypot(p[0] - bx, p[1] - by) < 8 for bx, by, _u in self.hunt_ban)]
+        h = self.hunt
+        if h is not None:
+            same = [p for p in cands if math.hypot(p[0] - h["x"], p[1] - h["y"]) < 7]
+            if same:
+                p = min(same, key=lambda p: math.hypot(p[0] - h["x"], p[1] - h["y"]))
+                h["x"], h["y"], h["seen_t"] = p[0], p[1], now
+            elif now - h["seen_t"] > 2.5:
+                if math.hypot(h["x"] - px, h["y"] - py) < 16:
+                    self.stats["shaman_down"] += 1
+                    self.log(f"小地圖：{name[h['kind']]}的圖示消失了（打掉了，這局第 {self.stats['shaman_down']} 個）")
+                h = self.hunt = None
+                self.hunt_path = None
+        if h is None:
+            if not cands:
+                return None
+            p = min(cands, key=lambda p: math.hypot(p[0] - px, p[1] - py))
+            h = self.hunt = {"x": p[0], "y": p[1], "kind": p[3], "seen_t": now, "best": None, "best_t": now,
+                             "near_t": None, "spin": 1.0}
+            self.hunt_path, self.hunt_path_t = None, 0.0
+            self.stats["shaman_seen"] += 1
+            self.log(f"小地圖：{name[p[3]]}出現了（地圖上有 {len(self.portraits)} 個）→ 過去打掉它"
+                     "（不打掉會一直放紫色的範圍技）")
+        gx, gy = h["x"], h["y"]
+        dist = math.hypot(gx - px, gy - py)
+        if dist <= HUNT_NEAR:
+            if h["near_t"] is None:
+                h["near_t"] = now
+            elif now - h["near_t"] > HUNT_GIVEUP:
+                self.hunt_ban.append((gx, gy, now + 45))
+                self.log(f"小地圖：{name[h['kind']]}打了 {int(HUNT_GIVEUP)} 秒圖示還在 → 先去別的地方，等一下再回來")
+                self.hunt, self.hunt_path = None, None
+                return None
+            # 在旁邊繞圈（站著不動最容易被範圍技打中）：沿著圓周走，太遠就往裡靠、太近就往外
+            if dist < 0.5:
+                rx, ry = 1.0, 0.0
+            else:
+                rx, ry = (px - gx) / dist, (py - gy) / dist
+            tx, ty = -ry * h["spin"], rx * h["spin"]
+            if self.free_dist(key_dir((tx, ty)) or (tx, ty), 2.5) < 2.5 - 0.01:
+                h["spin"] = -h["spin"]              # 前面是牆 → 反方向繞
+                tx, ty = -tx, -ty
+            k = max(-1.0, min(1.0, (dist - HUNT_RING) / HUNT_RING))
+            d = _norm((tx - k * rx, ty - k * ry))
+            return (d, dist, h["kind"]) if d is not None else None
+        h["near_t"] = None
+        if self.hunt_path is None or now - self.hunt_path_t > 1.2:
+            obst = self._obstacles(now).copy()
+            H, W = obst.shape
+            sx, sy = int(min(max(px, 0), W - 1)), int(min(max(py, 0), H - 1))
+            ex, ey = int(min(max(gx, 0), W - 1)), int(min(max(gy, 0), H - 1))
+            obst[max(0, sy - 2):sy + 3, max(0, sx - 2):sx + 3] = False
+            cv2.circle(obst.view(np.uint8), (ex, ey), 5, 0, -1)      # 圖示蓋住的地方看不到地形
+            self.hunt_path = astar(obst, (sx, sy), (ex, ey), max_nodes=25000)
+            self.hunt_path_t = now
+        path = self.hunt_path
+        # 有沒有越走越近：要繞路的時候直線距離會先變遠，所以看「剩下的路還有多長」
+        i0 = min(range(len(path)), key=lambda i: math.hypot(path[i][0] - px, path[i][1] - py)) if path else 0
+        left = float(len(path) - i0) if path else dist
+        if h["best"] is None or left < h["best"] - 1.5:
+            h["best"], h["best_t"] = left, now
+        elif now - h["best_t"] > HUNT_STALL:
+            self.hunt_ban.append((gx, gy, now + 40))
+            self.stats["unreach"] += 1
+            self.log(f"小地圖：{name[h['kind']]}走不過去 → 先跳過這一個")
+            self.hunt, self.hunt_path = None, None
+            return None
+        if not path:        # 小地圖上找不到路（地形還沒學完）→ 直接朝它走，走不動會自己跳過
+            d = _norm((gx - px, gy - py))
+            return (self.steer(d, need=min(LOOK, dist)), dist, h["kind"]) if d is not None else None
+        wp = next((p for p in path[i0:] if math.hypot(p[0] - px, p[1] - py) >= 4), path[-1])
+        nd = _norm((wp[0] - px, wp[1] - py)) or _norm((gx - px, gy - py))
+        if nd is None:
+            return None
+        return self.steer(nd, need=min(LOOK, math.hypot(wp[0] - px, wp[1] - py))), dist, h["kind"]
 
     def mark_block(self, d, now):
         """撞到東西的地方（自己前面一點）記成障礙，這場都會避開"""
@@ -1108,5 +1262,6 @@ for _n, _d in (("ready", False), ("steer", lambda a: a[0] if a else None),
                ("route", lambda a: a[0] if a else None), ("goal_dir", None), ("explore_dir", None),
                ("escape_dir", None), ("mark_block", None), ("add_items", None), ("magnet_near", False),
                ("goal_close", False), ("debug_image", None), ("save", None),
-               ("free_dist", lambda a: a[1] if len(a) > 1 else 0.0), ("arena_state", None), ("boss_away", False)):
+               ("free_dist", lambda a: a[1] if len(a) > 1 else 0.0), ("arena_state", None), ("boss_away", False),
+               ("hunt_dir", None)):
     _safe(_n, _d)

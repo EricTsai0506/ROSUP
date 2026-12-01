@@ -118,7 +118,7 @@ def _new_mss():
     return mss.MSS() if hasattr(mss, "MSS") else mss.mss()
 
 
-VERSION = "1.6.21"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
+VERSION = "1.6.22"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
 FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "bot_config.json")
@@ -396,6 +396,9 @@ DEFAULT_CONFIG = {
         "duel_times": {"哥布靈王座": [180, 360]},   # 頭目離開王座、下場貼身單挑的時間（秒）：快到的時候先停止撿東西、開始繞圈
         "duel_prep_sec": 12,
         "boss_resume_hp": 0.97,      # 頭目一直在場的關卡（打超過 90 秒）：HP 回到這個比例以上就回去撿東西，再掉血再躲
+        "purple_dodge": True,        # 躲紫色預警（加強選項「薩滿施法者／圖騰」的整排斜線、圓圈；平常撿東西時也躲）
+        "shaman_hunt": True,         # 小地圖上出現薩滿圖騰／施法者的大頭照 → 先過去打掉（不打掉會一直放紫色範圍技）
+        "shaman_hunt_min_hp": 0.3,   # HP 低於這個比例先不去打（先繞圈躲、等回血），回到 0.45 以上再去
     },
     "browser": {
         "mode": "cdp",
@@ -2611,6 +2614,8 @@ def death_cause(now):
         b = GAME["boss_log"][-1]
     if b is not None:
         return "頭目 " + _rep.boss_name(b.get("name"))
+    if now - GAME.get("purple_seen_t", 0) < 8:      # 倒下前幾秒畫面上有紫色預警（薩滿施法者／圖騰的範圍技）
+        return "薩滿的紫色範圍技"
     recent = {w for w, t in GAME.get("kite_hist", []) if now - t < 30}
     for w, label in (("一大群怪物包圍", "一大群怪物包圍"), ("被怪物圍住", "被怪物圍住"),
                      ("HP 掉很快", "HP 掉很快（小怪）"), ("HP 太低", "HP 太低（小怪）")):
@@ -5984,10 +5989,13 @@ def run(cfg):
                                 kite_why=None, boss_hp0=None, boss_seen=[], hp_hist=[], hp_drop_until=0,
                                 crowd_until=0, battle_t0=now, boss_log=[], boss_cur=None, hp_min_pct=None,
                                 kite_hist=[], char_lv=None, boss_end_t=0, boss_end_log=None,
-                                mvp_first_t=0, bar_t=0, bar_hit_t=0, arena_logged=False, duel_t=0)
+                                mvp_first_t=0, bar_t=0, bar_hit_t=0, arena_logged=False, duel_t=0,
+                                hunt_t=0, hunt_low=False, purple_dodges=0, purple_logged=False, purple_seen_t=0)
                     GAME.pop("crowd_since", None)
                     if dodger:
                         dodger.stats['dodge'] = 0
+                        dodger.purple_t = 0.0
+                        dodger.purple_on = bool(mcfg.get("purple_dodge", True))
                     with watcher.lock:              # 上一場的地圖名稱不要帶到這一場
                         watcher.res.pop("map_name", None)
                         watcher.last_map = None
@@ -6000,6 +6008,9 @@ def run(cfg):
                         log(f"這局撞到東西 {bumps} 次；小地圖幫忙轉彎 {st_['steer']} 次、"
                             f"繞路 {st_['reroute']} 次、跳過走不到的東西 {st_['unreach']} 次、"
                             f"帶去撿寶箱／磁鐵 {st_['goals']} 次")
+                        if st_.get("shaman_seen") or GAME.get("purple_dodges"):
+                            log(f"這局薩滿圖騰／施法者：去打了 {st_.get('shaman_seen', 0)} 個、"
+                                f"打掉 {st_.get('shaman_down', 0)} 個；躲紫色預警 {GAME.get('purple_dodges', 0)} 次")
                     else:
                         log(f"這局撞到東西 {bumps} 次")
                     done_ = bool(GAME.get("game_counted")) and now - battle_t0 > 60
@@ -6279,7 +6290,12 @@ def run(cfg):
                     time.sleep(0.05)
                     continue
                 # 頭目（MVP）在場：地上的紅色預警範圍 → 站在裡面就往最近的安全處走
-                dodge_on = dodger is not None and not dry and (mvp_on or bool(GAME.get("kite_why")))
+                # 紫色預警（薩滿施法者／圖騰）整場隨時都會出現 → 剛看到紫色預警、或正要去打薩滿的時候也要躲
+                if dodger is not None and dodger.purple_t:
+                    GAME["purple_seen_t"] = dodger.purple_t
+                dodge_on = dodger is not None and not dry and (
+                    mvp_on or bool(GAME.get("kite_why")) or now - dodger.purple_t < 2.5
+                    or now - GAME.get("hunt_t", 0) < 2.0)
                 if not dodge_on and dodger is not None and not dry and mcfg.get("crowd_kite", True) \
                         and now >= GAME.get("crowd_next", 0):
                     # 平常也看一下周圍怪物多不多（每 0.15 秒一次）
@@ -6310,12 +6326,26 @@ def run(cfg):
                             _mmod.LOOK, dist_ / (mmap.scale or _mmod.DEFAULT_SCALE)) - 0.01
                     ar_ = mmap.arena_state() if mm_ok else None
                     # 圍牆場地裡靠近牆的時候：同樣距離的安全點，選往場地中央的那個
-                    esc_ = dodger.escape(lc, now, wall_ok=wall_ok,
-                                         prefer=ar_[0] if ar_ is not None and ar_[1] >= 0.6 else d)
+                    # 只是因為紫色預警才開著的時候（頭目不在、也沒在繞圈躲）：只躲紫色的，
+                    # 不然打怪的橘紅色傷害數字偶爾會被當成紅色預警，撿東西會一直被打斷
+                    if mvp_on or GAME.get("kite_why") or dodger.purple_near(lc):
+                        esc_ = dodger.escape(lc, now, wall_ok=wall_ok,
+                                             prefer=ar_[0] if ar_ is not None and ar_[1] >= 0.6 else d)
+                    else:
+                        esc_ = None
                     if esc_ is not None:
                         d = esc_[0]
                         GAME["move_dir"] = d
-                        if dodger.stats["dodge"] == 1 or now >= GAME.get("dodge_log_next", 0):
+                        purple_ = dodger.purple_near(lc)
+                        if purple_ and now >= GAME.get("purple_cnt_next", 0):
+                            GAME["purple_cnt_next"] = now + 1.0       # 同一波只算一次
+                            GAME["purple_dodges"] = GAME.get("purple_dodges", 0) + 1
+                        if purple_ and not GAME.get("purple_logged"):
+                            GAME["purple_logged"] = True
+                            GAME["dodge_log_next"] = now + 10
+                            log(f"踩到紫色預警範圍（薩滿的範圍技）→ 往安全的地方躲（約 {esc_[1]} 像素）；"
+                                "這局之後每次都會躲，結束時再報次數")
+                        elif not purple_ and (dodger.stats["dodge"] == 1 or now >= GAME.get("dodge_log_next", 0)):
                             GAME["dodge_log_next"] = now + 10
                             log(f"踩到頭目的紅色預警範圍 → 往安全的地方躲（約 {esc_[1]} 像素）")
                         if boss_cap["game"] == GAME.get("games_done", 0) and now >= GAME.get("dodge_img_next", 0):
@@ -6378,6 +6408,20 @@ def run(cfg):
                         log("躲避走位結束 → 回到平常撿東西")
                         dodger.reset_kite()
                     GAME["kite_why"] = kite_why
+                # 薩滿圖騰／施法者（小地圖上的圓形大頭照）：先過去打掉。HP 太低的時候先不去，照下面的繞圈躲
+                if mm_ok and dodger is not None and mcfg.get("shaman_hunt", True) and not hold_on and not duel:
+                    hp_ = GAME.get("last_hp")
+                    pct_ = hp_[0] / hp_[1] if hp_ and hp_[1] else 1.0
+                    lo_ = mcfg.get("shaman_hunt_min_hp", 0.3)
+                    GAME["hunt_low"] = pct_ < (max(lo_ + 0.15, 0.45) if GAME.get("hunt_low") else lo_)
+                    hd_ = None if GAME["hunt_low"] else mmap.hunt_dir(now)
+                    if hd_ is not None and hd_[0] is not None:
+                        GAME["hunt_t"] = now
+                        d = dodger.veto(hd_[0], lc)         # 路上有預警就繞一下
+                        GAME["move_dir"] = d
+                        MOVER.set(d, True, center)
+                        time.sleep(0.03)
+                        continue
                 if kite_why:
                     free_ = None
                     if mm_ok:
