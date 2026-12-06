@@ -381,7 +381,7 @@ class App:
         ttk.Label(of, text="速度").pack(side="left")
         ttk.Combobox(of, textvariable=self.v_fspeed, values=list(self.FSPEED_CHOICES.values()),
                      state="readonly", width=7).pack(side="left", padx=6)
-        ttk.Label(of, text="出發前視窗的「模式」「速度」；x2、x3 反應時間變短，比較容易漏躲",
+        ttk.Label(of, text="出發前視窗的「模式」「速度」（遊戲 12 月改版後拿掉了速度，速度的設定現在沒有作用）",
                   foreground="#666").pack(side="left", padx=6)
         # 遠征難度視窗下面打勾的加強選項（更強的首領、復仇、薩滿圖騰…；遊戲 11/30 新增）
         self.MODS_CHOICES = {"keep": "不調整", "all": "全部打勾", "none": "全部不打勾", "custom": "只打勾右邊寫的"}
@@ -940,7 +940,7 @@ class App:
             try:
                 import browser_cdp as bc
                 exe = bc.find_edge(b.get("edge_path", ""))
-                bc.launch_browser(exe, b.get("url", "https://ro-survivors.com"),
+                bc.launch_browser(exe, b.get("url") or rb.GAME_URL,
                                   int(b.get("port", 9229)),
                                   os.path.join(rb.BASE_DIR, "edge_profile"),
                                   tuple(b.get("window_size", [1280, 960])), log=rb.log)
@@ -956,7 +956,7 @@ class App:
             if bc.open_settings(exe, os.path.join(rb.BASE_DIR, "edge_profile")):
                 messagebox.showinfo(APP_TITLE, "已在遊戲用的 Edge 開啟「系統與效能」設定。\n\n"
                                     "請把「效率模式」關掉，\n"
-                                    "並在「睡眠索引標籤」的例外清單加入 ro-survivors.com，\n"
+                                    "並在「睡眠索引標籤」的例外清單加入 ro-survivors.net，\n"
                                     "避免切到其他程式時遊戲變慢。")
             else:
                 messagebox.showwarning(APP_TITLE, "找不到 Edge（msedge.exe）")

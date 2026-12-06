@@ -24,6 +24,7 @@ PORTRAIT_R = 0.088    # 圓形大頭照（薩滿圖騰／施法者）的半徑 �
 HUNT_NEAR = 6.0       # 離大頭照這麼近（小地圖像素，約 120 畫面像素）就算到了 → 在旁邊繞著打
 HUNT_RING = 3.5       # 繞的時候離它多遠
 HUNT_STALL = 10.0     # 這麼多秒都沒有更接近 → 走不過去，先跳過
+MM_REF = 209         # 小地圖分析用的大小（舊介面小地圖的寬度；新介面小地圖比較小 → 先放大到這個大小，所有門檻照舊）
 HUNT_GIVEUP = 30.0    # 在旁邊打了這麼多秒圖示還在 → 先去別的地方，等一下再回來
 
 
@@ -32,12 +33,13 @@ HUNT_GIVEUP = 30.0    # 在旁邊打了這麼多秒圖示還在 → 先去別的
 # ---------------------------------------------------------------------
 def find_panel(frame):
     """右上角小地圖：標題列是很均勻的藍色（上淺下深）。
+    舊介面是淺藍色的標題列；12 月初改版後是深藍色（亮度只有 75～130）、下面多一條金色的線、小地圖也變小了。
     回傳 ((地圖區 x, y, w, h), (標題列 x, y, w, h)) 或 None"""
     H, W = frame.shape[:2]
     x0, y1 = int(W * 0.66), int(H * 0.30)
     sub = frame[:y1, x0:]
     hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
-    blue = (hsv[:, :, 0] >= 100) & (hsv[:, :, 0] <= 126) & (hsv[:, :, 1] >= 50) & (hsv[:, :, 2] >= 120)
+    blue = (hsv[:, :, 0] >= 100) & (hsv[:, :, 0] <= 126) & (hsv[:, :, 1] >= 50) & (hsv[:, :, 2] >= 60)
     b0, b1 = int(W * 0.86) - x0, int(W * 0.96) - x0
     if b1 - b0 < 10:
         return None
@@ -70,6 +72,16 @@ def find_panel(frame):
         return None
     mx0, mx1 = x0 + xa + 3, x0 + xb - 3
     my0 = yb + 3
+    # 新介面：標題列下面有一條金色（很亮）＋一條深色的邊 → 跳過，從真正的地圖開始
+    mid_x = x0 + (xa + xb) // 2
+    for _ in range(4):
+        if my0 >= H:
+            break
+        px = frame[my0, mid_x - 10:mid_x + 10].astype(np.int32)
+        if px.max(axis=1).mean() >= 200 or px.max(axis=1).mean() <= 35:
+            my0 += 1
+        else:
+            break
     my1 = min(H, my0 + (mx1 - mx0))
     if my1 - my0 < 40:
         return None
@@ -422,8 +434,13 @@ class MiniMap:
 
     def _file(self, name):
         safe = re.sub(r"[^\w一-鿿]+", "_", name).strip("_") or "map"
-        w, h = self.panel[0][2], self.panel[0][3]
+        w, h = self.panel[0][2], self.panel[0][3]      # 用小地圖「實際」的大小命名：新舊介面學到的地形分開存
         return os.path.join(self.dir, f"{safe}_{w}x{h}.npz")
+
+    def _msize(self):
+        """分析用的小地圖大小 (高, 寬)：跟舊介面差很多就放大／縮小到 MM_REF"""
+        w, h = self.panel[0][2], self.panel[0][3]
+        return (MM_REF, MM_REF) if abs(w - MM_REF) > 4 else (h, w)
 
     def set_name(self, name):
         """讀到地圖名稱：換地圖就存舊的、載入新的"""
@@ -434,7 +451,7 @@ class MiniMap:
         old_bg, old_seen, old_w, old_o = self.bg, self.seen, self.wbins, self.obins
         old_scale = (self.scale, self.scale_obs)
         old_bump = self.bumpc
-        same_size = old_bg is not None and old_bg.shape[:2] == (self.panel[0][3], self.panel[0][2])
+        same_size = old_bg is not None and old_bg.shape[:2] == self._msize()
         keep = self.name is None and same_size      # 名稱還沒讀到前學的，算這張地圖的
         self._clear_model()
         self.name = name
@@ -443,7 +460,7 @@ class MiniMap:
             if os.path.exists(path):
                 z = np.load(path)
                 bg, seen = z["bg"], z["seen"]
-                if bg.shape[:2] == (self.panel[0][3], self.panel[0][2]) and z["wbins"].shape == (4096,):
+                if bg.shape[:2] == self._msize() and z["wbins"].shape == (4096,):
                     self.bg, self.seen = bg.copy(), seen.copy()
                     self.wbins = z["wbins"].astype(np.float32)
                     self.obins = z["obins"].astype(np.float32)
@@ -539,6 +556,20 @@ class MiniMap:
         if name:
             self.set_name(name)
         mm = frame[my:my + mh, mx:mx + mw]
+        sz = self._msize()
+        if mm.shape[:2] != sz:          # 新介面的小地圖比較小 → 放大成舊的大小再分析
+            raw = mm
+            mm = cv2.resize(mm, (sz[1], sz[0]), interpolation=cv2.INTER_NEAREST)   # 不混色：小圖示的顏色照原樣
+            # 新介面的寶箱、磁鐵、薩滿大頭照圖示變小了，還沒有實際的畫面可以調 → 存幾張不失真的小地圖給開發者看
+            n_ = getattr(self, "ui_samples", 0)
+            if n_ < 20 and now >= getattr(self, "ui_sample_t", 0):
+                self.ui_sample_t, self.ui_samples = now + 30.0, n_ + 1
+                try:
+                    d_ = os.path.join(self.dir, "new_ui_samples")
+                    os.makedirs(d_, exist_ok=True)
+                    cv2.imwrite(os.path.join(d_, time.strftime("mm_%m%d_%H%M%S.png")), raw)
+                except Exception:
+                    pass
         red, white, gold = _masks(mm)
         if now >= self.port_next:
             self.port_next = now + 0.4

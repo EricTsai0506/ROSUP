@@ -118,7 +118,7 @@ def _new_mss():
     return mss.MSS() if hasattr(mss, "MSS") else mss.mss()
 
 
-VERSION = "1.6.22"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
+VERSION = "1.6.23"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
 FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "bot_config.json")
@@ -247,8 +247,12 @@ def chest_variant(name):
 # =====================================================================
 #  預設設定
 # =====================================================================
+GAME_URL = "https://ro-survivors.net/"       # 遊戲網址（2026/12 從 ro-survivors.com 換過來）
+OLD_GAME_URLS = ("https://ro-survivors.com", "http://ro-survivors.com",
+                 "https://www.ro-survivors.com", "http://www.ro-survivors.com")
+
 DEFAULT_CONFIG = {
-    "config_version": 19,
+    "config_version": 20,
     "window_title": "",
     "dry_run": True,
     "debug_snapshots": True,
@@ -402,7 +406,7 @@ DEFAULT_CONFIG = {
     },
     "browser": {
         "mode": "cdp",
-        "url": "https://ro-survivors.com",
+        "url": GAME_URL,
         "port": 9229,
         "edge_path": "",
         "window_size": [1280, 960],
@@ -519,7 +523,10 @@ def migrate_config(cfg, ver=None):
             cfg["levelup"]["think_sec"] = [0.08, 0.22]
         if cfg["chest"].get("think_sec") == [0.2, 0.5]:
             cfg["chest"]["think_sec"] = [0.1, 0.25]
-    cfg["config_version"] = 19
+    if ver < 20:    # 遊戲換網址：設定檔裡還是舊網址的改成新的（自己填了別的網址的不動）
+        if (cfg["browser"].get("url") or "").strip().rstrip("/").lower() in OLD_GAME_URLS:
+            cfg["browser"]["url"] = GAME_URL
+    cfg["config_version"] = 20
     return cfg
 
 
@@ -2583,10 +2590,21 @@ def duel_soon(timer, stage, mcfg):
 
 
 def hud_live(frame):
-    """戰鬥畫面是不是「正在跑」：上方中間的計時器是白底的；選單、結算畫面蓋住時整個畫面會變暗"""
+    """戰鬥畫面是不是「正在跑」：看上方中間的計時器；選單、結算畫面蓋住時整個畫面會變暗。
+    舊介面：計時器是白底的。12 月初改版後：深藍色的膠囊、淡紫色的數字 → 兩種都認"""
     H, W = frame.shape[:2]
     c = frame[int(.012 * H):int(.058 * H), int(.455 * W):int(.545 * W)]
-    return c.size > 0 and float((c.max(axis=2) >= 215).mean()) >= 0.55
+    if c.size == 0:
+        return False
+    mx = c.max(axis=2)
+    if float((mx >= 215).mean()) >= 0.55:
+        return True
+    c = c.astype(np.int16)
+    b, g, r = c[..., 0], c[..., 1], c[..., 2]
+    navy = (b >= g) & (b - r >= 5) & (mx >= 18) & (mx <= 75)       # 深藍色的底
+    digit = (c.min(axis=2) >= 150) & (b - r >= 18)                  # 亮的淡紫色數字（藍比紅多 30～45）
+    # 舊介面的升級選單，白色的「升級！」標題剛好在這個位置 → 白字（藍、紅差不多）不算
+    return float(navy.mean()) >= 0.35 and float(digit.mean()) >= 0.04
 
 
 def kite_release(now, hp, mcfg):
@@ -5459,7 +5477,7 @@ def menu_time_report():
 
 
 def menu_dark(frame, now):
-    """戰鬥中整個畫面變暗（上方的計時器不再是白底）= 選單跳出來了。連續 3 張、超過 0.15 秒才算，
+    """戰鬥中整個畫面變暗（上方的計時器看不清楚了）= 選單跳出來了。連續 3 張、超過 0.15 秒才算，
     每次變暗只回報一次（不是選單的話就等背景辨識照舊處理）"""
     if hud_live(frame):
         GAME["dark_n"], GAME["dark_done"] = 0, False
@@ -5646,7 +5664,7 @@ def restart_edge(bcfg, old_page):
             return None
     time.sleep(3)          # 等 Edge 完全結束（設定檔解除鎖定）
     exe = bc.find_edge(bcfg.get("edge_path", ""))
-    if not bc.launch_browser(exe, bcfg.get("url", "https://ro-survivors.com"), port,
+    if not bc.launch_browser(exe, bcfg.get("url") or GAME_URL, port,
                              os.path.join(BASE_DIR, "edge_profile"),
                              tuple(bcfg.get("window_size", [1280, 960])), log=log):
         return None
@@ -5703,7 +5721,7 @@ def run(cfg):
         import browser_cdp as bc
         exe = bc.find_edge(bcfg.get("edge_path", ""))
         profile = os.path.join(BASE_DIR, "edge_profile")
-        if not bc.launch_browser(exe, bcfg.get("url", "https://ro-survivors.com"),
+        if not bc.launch_browser(exe, bcfg.get("url") or GAME_URL,
                                  int(bcfg.get("port", 9229)), profile,
                                  tuple(bcfg.get("window_size", [1280, 960])), log=log):
             return

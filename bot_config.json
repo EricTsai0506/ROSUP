@@ -184,7 +184,7 @@
   },
   "browser": {
     "mode": "cdp",
-    "url": "https://ro-survivors.com",
+    "url": "https://ro-survivors.net/",
     "port": 9229,
     "edge_path": "",
     "window_size": [
