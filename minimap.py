@@ -26,53 +26,119 @@ HUNT_RING = 3.5       # 繞的時候離它多遠
 HUNT_STALL = 10.0     # 這麼多秒都沒有更接近 → 走不過去，先跳過
 MM_REF = 209         # 小地圖分析用的大小（舊介面小地圖的寬度；新介面小地圖比較小 → 先放大到這個大小，所有門檻照舊）
 HUNT_GIVEUP = 30.0    # 在旁邊打了這麼多秒圖示還在 → 先去別的地方，等一下再回來
+SHAMAN_MISS = 8       # 大頭照連續這麼多次（每 0.4 秒看一次 ≈ 3 秒）都沒看到才算不見了（被箭頭、特效擋住一下不算）
+SHAMAN_KILL_R = 22.0  # 不見之前幾秒內自己離它這麼近（小地圖像素）→ 算打掉了
+SHAMAN_NAME = {"totem": "薩滿圖騰", "caster": "薩滿施法者"}
 
 
 # ---------------------------------------------------------------------
 #  找小地圖、找箭頭
 # ---------------------------------------------------------------------
+HDR_RATIO = (0.10, 0.21)    # 標題列高度 ÷ 標題列寬度（舊介面 34/216、12/6 版 25/158 ≈ 0.157）
+
+
+def _row_runs(mask_row, mid):
+    if not mask_row[mid]:
+        return None
+    a = mid
+    while a > 0 and mask_row[a - 1]:
+        a -= 1
+    b = mid
+    while b + 1 < len(mask_row) and mask_row[b + 1]:
+        b += 1
+    return a, b
+
+
+BTN_X = (0.084, 0.754, 0.914)   # 小地圖下面三顆按鈕（統計、－、＋）的中心，÷ 地圖寬
+BTN_Y = 0.926
+
+
+def _buttons_ok(frame, mx0, my0, mw):
+    """驗證：地圖下面要有那三顆按鈕（白底或深藍底的小方塊）→ 範圍沒抓錯"""
+    H, W = frame.shape[:2]
+    r = max(3, int(mw * 0.045))
+    good = 0
+    for rx in BTN_X:
+        best = 0.0
+        for dy in (-0.04, -0.02, 0.0, 0.02, 0.04):
+            cx, cy = int(mx0 + rx * mw), int(my0 + (BTN_Y + dy) * mw)
+            if cy - r < 0 or cy + r > H or cx - r < 0 or cx + r > W:
+                continue
+            hsv = cv2.cvtColor(frame[cy - r:cy + r, cx - r:cx + r], cv2.COLOR_BGR2HSV)
+            h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+            white = (s <= 60) & (v >= 190)
+            navy = (h >= 100) & (h <= 126) & (s >= 70) & (v >= 45) & (v <= 150)
+            best = max(best, float(white.mean()), float(navy.mean()))
+        good += best >= 0.55
+    return good >= 2
+
+
 def find_panel(frame):
-    """右上角小地圖：標題列是很均勻的藍色（上淺下深）。
-    舊介面是淺藍色的標題列；12 月初改版後是深藍色（亮度只有 75～130）、下面多一條金色的線、小地圖也變小了。
-    回傳 ((地圖區 x, y, w, h), (標題列 x, y, w, h)) 或 None"""
+    """右上角小地圖。回傳 ((地圖區 x, y, w, h), (標題列 x, y, w, h)) 或 None
+    標題列是藍色、上下漸層、左邊有地圖名稱和座標的字。介面改過好幾次：
+    - 舊介面／12/7 之後：淺藍色標題列，地圖約 209 像素
+    - 12/6 那一版：深藍色標題列、下面一條金線，地圖約 151 像素
+    以前是找「顏色均勻的藍色列」，但地圖上方剛好是深藍色的海（哥布靈營地）時，海也會被當成標題列
+    → 小地圖範圍抓錯、大小一直變（薩滿大頭照因此認不出來）。
+    現在：只用標題列最上面那幾列（海的顏色比標題列飽和很多，不算）量出寬度，
+    標題列的底在右邊沒有字的地方找，最後確認地圖下面有那三顆按鈕。"""
     H, W = frame.shape[:2]
     x0, y1 = int(W * 0.66), int(H * 0.30)
     sub = frame[:y1, x0:]
     hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
-    blue = (hsv[:, :, 0] >= 100) & (hsv[:, :, 0] <= 126) & (hsv[:, :, 1] >= 50) & (hsv[:, :, 2] >= 60)
+    hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    blue = (hh >= 100) & (hh <= 126) & (ss >= 50) & (vv >= 60)
     b0, b1 = int(W * 0.86) - x0, int(W * 0.96) - x0
     if b1 - b0 < 10:
         return None
-    v = hsv[:, b0:b1, 2].astype(np.float32)
+    v = vv[:, b0:b1].astype(np.float32)
     bm = blue[:, b0:b1]
     frac = bm.mean(axis=1)
     std = np.array([v[y][bm[y]].std() if bm[y].sum() > 5 else 99.0 for y in range(len(v))])
-    clean = np.nonzero((frac >= 0.9) & (std <= 2.5))[0]   # 沒有字、顏色均勻的那幾列
-    if len(clean) < 4:
+    sat = np.array([np.median(ss[y, b0:b1][bm[y]]) if bm[y].sum() > 5 else 255 for y in range(len(v))])
+    # 標題列最上面幾列：顏色均勻（還沒到字）。地圖上方如果是深藍色的海，海也很均勻 → 海的顏色比標題列飽和很多（S 170 以上）
+    clean = np.nonzero((frac >= 0.9) & (std <= 5.0) & (sat <= 165))[0]
+    if len(clean) < 3:
         return None
-    grp = [int(clean[0])]
+    run = [int(clean[0])]
     for y in clean[1:]:
-        if y - grp[0] <= 60:
-            grp.append(int(y))
-    ya, yb = grp[0], grp[-1]
-    if yb - ya < 10 or ya > H * 0.2:
+        if y - run[-1] <= 2:
+            run.append(int(y))
+        else:
+            break
+    if len(run) < 3 or run[0] > H * 0.2:
         return None
-    cols = blue[grp[-3:]].all(axis=0)      # 標題列下面幾列（上面是圓角）
     mid = (b0 + b1) // 2
-    if not cols[mid]:
+    # 標題列的寬度（上面是圓角 → 用這段最寬的一列）
+    # 寬度：這幾列最常見的寬度（上面圓角的列比較窄；旁邊剛好是藍色背景〔晚上的天空〕的列會比較寬）
+    rr = [r for r in (_row_runs(blue[y], mid) for y in run) if r]
+    if not rr:
         return None
-    xa = mid
-    while xa > 0 and cols[xa - 1]:
-        xa -= 1
-    xb = mid
-    while xb + 1 < len(cols) and cols[xb + 1]:
-        xb += 1
+    xa, xb = max(rr, key=lambda r: (sum(1 for q in rr if abs(q[0] - r[0]) <= 1 and abs(q[1] - r[1]) <= 1), r[1] - r[0]))
     w = xb - xa + 1
     if not (W * 0.10 <= w <= W * 0.28) or x0 + xb < W * 0.93:
         return None
+    ya = run[0]
+    # 標題列的底：在右邊沒有字的地方，由上往下找顏色突然變很多的那一列（下面是金線／地圖）
+    ca, cb = max(xa, xb - int(w * 0.2)), xb - int(w * 0.05)
+    lo, hi = ya + int(w * HDR_RATIO[0]), min(sub.shape[0] - 1, ya + int(w * HDR_RATIO[1]) + 2)
+    med = np.median(sub[:, ca:cb].astype(np.int32), axis=1)
+    yb = None
+    for y in range(lo, hi + 1):
+        if np.abs(med[y] - med[y - 1]).sum() > 60 or not blue[y, ca:cb].mean() >= 0.5:
+            yb = y - 1
+            break
+    if yb is None:
+        return None
+    # 寬度用標題列底部再量一次（沒有圓角、沒有字）：每一列各量、取最常見的
+    rb_ = [r for r in (_row_runs(blue[y], mid) for y in range(max(ya + 1, yb - 4), yb)) if r]
+    if rb_:
+        r = max(rb_, key=lambda r: (sum(1 for q in rb_ if abs(q[0] - r[0]) <= 1 and abs(q[1] - r[1]) <= 1),
+                                    r[1] - r[0]))
+        if abs((r[1] - r[0]) - (xb - xa)) <= 12:
+            xa, xb = r
     mx0, mx1 = x0 + xa + 3, x0 + xb - 3
-    my0 = yb + 3
-    # 新介面：標題列下面有一條金色（很亮）＋一條深色的邊 → 跳過，從真正的地圖開始
+    my0 = yb + 1
     mid_x = x0 + (xa + xb) // 2
     for _ in range(4):
         if my0 >= H:
@@ -83,21 +149,49 @@ def find_panel(frame):
         else:
             break
     my1 = min(H, my0 + (mx1 - mx0))
-    if my1 - my0 < 40:
+    if my1 - my0 < 40 or not _buttons_ok(frame, mx0, my0, mx1 - mx0):
         return None
-    return (int(mx0), int(my0), int(mx1 - mx0), int(my1 - my0)), (int(x0 + xa), int(ya), int(w), int(yb - ya + 1))
+    return (int(mx0), int(my0), int(mx1 - mx0), int(my1 - my0)), (int(x0 + xa), int(ya), int(xb - xa + 1), int(yb - ya + 1))
 
 
 def _shift(m, dy, dx):
-    """把布林圖往 (dy, dx) 平移，空出來的地方補 False"""
+    """把圖往 (dy, dx) 平移，空出來的地方補 0／False（布林圖、彩色圖都可以）"""
     out = np.zeros_like(m)
-    H, W = m.shape
+    H, W = m.shape[:2]
     if abs(dy) >= H or abs(dx) >= W:
         return out
     ys, yd = (slice(0, H - dy), slice(dy, H)) if dy >= 0 else (slice(-dy, H), slice(0, H + dy))
     xs, xd = (slice(0, W - dx), slice(dx, W)) if dx >= 0 else (slice(-dx, W), slice(0, W + dx))
     out[yd, xd] = m[ys, xs]
     return out
+
+
+SCROLL_MAX = 40       # 小地圖最多一次捲動幾個像素（再多就是看錯了）
+SCROLL_MIN = 0.75     # 累積捲動超過這麼多像素才移（小於一個像素的抖動不算）
+
+
+def scroll_shift(prev, cur):
+    """比較兩張小地圖（灰階）：地圖內容往哪裡移了幾個像素 (dx, dy)（可以有小數）。量不準回傳 None。
+    比較大的地圖（例如哥布靈營地）小地圖會跟著角色左右捲動，記住的東西（目標、走不到的地方）要跟著移"""
+    H, W = cur.shape[:2]
+    h = int(H * 0.8)                         # 下面的按鈕不會跟著捲 → 不看
+    a, b = prev[:h].astype(np.float32), cur[:h].astype(np.float32)
+    win = cv2.createHanningWindow((W, h), cv2.CV_32F)
+    (dx, dy), resp = cv2.phaseCorrelate(a, b, win)
+    if resp < 0.2 or abs(dx) > SCROLL_MAX or abs(dy) > SCROLL_MAX:
+        return None
+    ix, iy = int(round(dx)), int(round(dy))
+    if max(abs(ix), abs(iy)) >= 3:
+        # 移比較多的時候確認一下：照這個量移過去以後，兩張圖真的比較像（不像就不算）
+        ys0, ys1 = max(0, iy), min(h, h + iy)
+        xs0, xs1 = max(0, ix), min(W, W + ix)
+        if ys1 - ys0 < h // 2 or xs1 - xs0 < W // 2:
+            return None
+        d1 = float(np.abs(b[ys0:ys1, xs0:xs1] - a[ys0 - iy:ys1 - iy, xs0 - ix:xs1 - ix]).mean())
+        d0 = float(np.abs(b[ys0:ys1, xs0:xs1] - a[ys0:ys1, xs0:xs1]).mean())
+        if d1 > d0 * 0.7:
+            return None
+    return float(dx), float(dy)
 
 
 def _masks(mm):
@@ -156,6 +250,7 @@ _PRIOR = (_BIN_HSV[:, 2] < 38) | ((_BIN_HSV[:, 0] >= 88) & (_BIN_HSV[:, 0] <= 12
 def find_portraits(mm):
     """小地圖上的圓形大頭照：白底、淡紫色外框，裡面是圖騰（深色石像）或施法者（拿法杖的人）。
     加強選項「薩滿圖騰／薩滿施法者」出現時遊戲會提示「找到並擊倒它」，位置就是用這個標的。
+    大頭照的大小照理說固定（小地圖寬的 0.088），介面改版、小地圖放大縮小時可能不一樣 → 標準大小找不到再試大一點、小一點的。
     回傳 [(x, y, 半徑, 種類), ...]，種類 = "totem"（圖騰）或 "caster"（施法者）"""
     H, W = mm.shape[:2]
     hsv = cv2.cvtColor(mm, cv2.COLOR_BGR2HSV)
@@ -165,7 +260,20 @@ def find_portraits(mm):
     if len(xs) < 40 or len(xs) > 0.2 * H * W:      # 太少 = 沒有；太多 = 這張地圖的地板本身就是這個顏色，分不出來
         return []
     white = ((s < 40) & (v > 215)).astype(np.uint8)
-    r0 = W * PORTRAIT_R
+    for k in PORTRAIT_SCALES:
+        out = _portraits_at(W * PORTRAIT_R * k, lav, white, xs, ys)
+        if out:
+            return out
+    return []
+
+
+PORTRAIT_SCALES = (1.0, 1.3, 0.8, 1.6)
+
+
+def _portraits_at(r0, lav, white, xs, ys):
+    H, W = lav.shape
+    if r0 < 6:
+        return []
     # 外框上的每一點都投票給「離它一個半徑」的位置 → 票最多的地方是圓心
     acc = np.zeros((H, W), np.float32)
     for rr in (r0 - 1.0, r0 + 1.0):
@@ -177,18 +285,19 @@ def find_portraits(mm):
     acc = cv2.GaussianBlur(acc, (5, 5), 0)
     yy, xx = np.ogrid[:H, :W]
     ang = np.linspace(0, 2 * math.pi, 48, endpoint=False)
+    dr = max(1.0, r0 * 0.054)        # 外框的粗細跟著大小
     out = []
     for _ in range(6):
         _mn, _mx, _l, (x, y) = cv2.minMaxLoc(acc)
         hit = 0
         for a in ang:       # 驗證：外框一圈有多少是淡紫色
-            for rr in (r0 - 2.5, r0 - 1.5, r0 - 0.5, r0 + 0.5, r0 + 1.5):
+            for rr in (r0 - 2.5 * dr, r0 - 1.5 * dr, r0 - 0.5 * dr, r0 + 0.5 * dr, r0 + 1.5 * dr):
                 px, py = int(round(x + rr * math.cos(a))), int(round(y + rr * math.sin(a)))
                 if 0 <= px < W and 0 <= py < H and lav[py, px]:
                     hit += 1
                     break
         ring = hit / float(len(ang))
-        inner = (xx - x) ** 2 + (yy - y) ** 2 <= (r0 - 3) ** 2
+        inner = (xx - x) ** 2 + (yy - y) ** 2 <= (r0 - 3 * dr) ** 2
         wf = float(white[inner].mean()) if inner.any() else 0.0
         if ring >= 0.62 and wf >= 0.15:
             out.append((float(x), float(y), float(r0), "caster" if wf >= 0.36 else "totem"))
@@ -365,6 +474,7 @@ class MiniMap:
         self.panel_ref = None     # 標題列平常的顏色（選單蓋住時會變暗 → 不更新）
         self.panel_next = 0
         self.panel_fail = 0
+        self.panel_cand = None    # 跟現在不一樣的範圍：要連續看到兩次才換
         self.name = None
         self.next_t = 0
         self.disabled = False
@@ -390,6 +500,7 @@ class MiniMap:
         self.visit = None
         self.block = None
         self.obst = None
+        self.sc_ref = None
 
     def new_game(self):
         """每一場戰鬥開始：先把上一場學到的存檔，等讀到這場的地圖名稱再載入那張地圖的地形
@@ -420,10 +531,12 @@ class MiniMap:
         self.goal_log_t = 0.0
         self.save_t = time.time() + 90
         self.stats = {"steer": 0, "reroute": 0, "unreach": 0, "goals": 0, "picked": 0,
-                      "shaman_seen": 0, "shaman_down": 0}
+                      "shaman_seen": 0, "shaman_hunt": 0, "shaman_down": 0, "scroll": 0}
         # 薩滿圖騰／施法者（小地圖上的圓形大頭照）
         self.portraits, self.port_next = [], 0.0
-        self.hunt = None            # 正要去打的那一個
+        self.shamans = []           # 記住的薩滿（跨過幾次沒看到、捲到小地圖外面也記得）：{x, y, kind, seen_t, miss, near_t}
+        self.sc_ref = None          # 量小地圖捲動用的上一張（灰階）
+        self.hunt = None            # 正要去打的那一個（self.shamans 裡的一個）
         self.hunt_path, self.hunt_path_t = None, 0.0
         self.hunt_ban = []          # (x, y, 到什麼時候) 走不過去／打不掉的，先跳過
         self.arena = None           # 圍牆裡面能走的範圍 (x0, y0, x1, y1)
@@ -435,12 +548,13 @@ class MiniMap:
     def _file(self, name):
         safe = re.sub(r"[^\w一-鿿]+", "_", name).strip("_") or "map"
         w, h = self.panel[0][2], self.panel[0][3]      # 用小地圖「實際」的大小命名：新舊介面學到的地形分開存
+        if abs(w - MM_REF) <= 6 and abs(h - MM_REF) <= 6:
+            w = h = MM_REF                              # 量的誤差（差 1～2 像素）不算不同大小
         return os.path.join(self.dir, f"{safe}_{w}x{h}.npz")
 
     def _msize(self):
         """分析用的小地圖大小 (高, 寬)：跟舊介面差很多就放大／縮小到 MM_REF"""
-        w, h = self.panel[0][2], self.panel[0][3]
-        return (MM_REF, MM_REF) if abs(w - MM_REF) > 4 else (h, w)
+        return (MM_REF, MM_REF)        # 一律換成同一個大小（差 1～2 像素的也是）→ 學到的地形、門檻都一樣
 
     def set_name(self, name):
         """讀到地圖名稱：換地圖就存舊的、載入新的"""
@@ -523,10 +637,20 @@ class MiniMap:
         if self.panel is None or now >= self.panel_next:
             p = find_panel(frame)
             self.panel_next = now + (5.0 if p else 1.5)
+            close = lambda p1, p2: all(abs(a - b) <= 8 for a, b in zip(p1[0], p2[0]))
             if p:
                 self.panel_fail = 0
-                if self.panel is not None and all(abs(a - b) <= 8 for a, b in zip(p[0], self.panel[0])):
+                if self.panel is not None and close(p, self.panel):
                     p = self.panel          # 只差幾個像素（量的誤差）→ 照舊，不重來
+                    self.panel_cand = None
+                elif self.panel is not None:
+                    # 跟現在用的差很多：可能是看錯（特效、傷害數字剛好蓋在小地圖上）→ 再看一次一樣才換
+                    if self.panel_cand is None or not close(p, self.panel_cand):
+                        self.panel_cand = p
+                        self.panel_next = now + 1.5
+                        p = self.panel
+                    else:
+                        self.panel_cand = None
                 if self.panel is None or p is not self.panel:
                     if self.panel is not None:
                         self.save()
@@ -557,12 +681,12 @@ class MiniMap:
             self.set_name(name)
         mm = frame[my:my + mh, mx:mx + mw]
         sz = self._msize()
-        if mm.shape[:2] != sz:          # 新介面的小地圖比較小 → 放大成舊的大小再分析
+        if mm.shape[:2] != sz:          # 小地圖大小不一樣（12/6 那一版比較小）→ 放大成舊的大小再分析
             raw = mm
             mm = cv2.resize(mm, (sz[1], sz[0]), interpolation=cv2.INTER_NEAREST)   # 不混色：小圖示的顏色照原樣
-            # 新介面的寶箱、磁鐵、薩滿大頭照圖示變小了，還沒有實際的畫面可以調 → 存幾張不失真的小地圖給開發者看
+            # 大小差很多的介面：寶箱、磁鐵、薩滿大頭照圖示的大小還沒有實際的畫面可以調 → 存幾張不失真的小地圖給開發者看
             n_ = getattr(self, "ui_samples", 0)
-            if n_ < 20 and now >= getattr(self, "ui_sample_t", 0):
+            if abs(mw - MM_REF) > 6 and n_ < 20 and now >= getattr(self, "ui_sample_t", 0):
                 self.ui_sample_t, self.ui_samples = now + 30.0, n_ + 1
                 try:
                     d_ = os.path.join(self.dir, "new_ui_samples")
@@ -570,6 +694,15 @@ class MiniMap:
                     cv2.imwrite(os.path.join(d_, time.strftime("mm_%m%d_%H%M%S.png")), raw)
                 except Exception:
                     pass
+        # 小地圖捲動了多少（比較大的地圖會跟著角色左右捲，例如哥布靈營地）→ 記住的位置都跟著移
+        g_ = cv2.cvtColor(mm, cv2.COLOR_BGR2GRAY)
+        if self.sc_ref is None or self.sc_ref.shape != g_.shape:
+            self.sc_ref = g_
+        else:
+            sh_ = scroll_shift(self.sc_ref, g_)
+            if sh_ is not None and max(abs(sh_[0]), abs(sh_[1])) >= SCROLL_MIN:
+                self._scroll(int(round(sh_[0])), int(round(sh_[1])))
+                self.sc_ref = g_
         red, white, gold = _masks(mm)
         if now >= self.port_next:
             self.port_next = now + 0.4
@@ -577,6 +710,7 @@ class MiniMap:
                 self.portraits = find_portraits(mm)
             except Exception:
                 self.portraits = []
+            self._track_shamans(now)
         self._find_icons(red, gold)
         if self.arena is not None:
             try:
@@ -623,6 +757,7 @@ class MiniMap:
             if (diff[both] > 70).mean() > 0.3:
                 self.seen[:] = False
                 self.lut = None
+                self.bumpc = None       # 撞過的位置也是照舊的小地圖記的 → 對不上了，重新記
         self.bg[upd] = mm[upd]
         newly = upd & ~self.seen
         self.seen |= upd
@@ -683,6 +818,77 @@ class MiniMap:
                     if len(self.scale_obs) >= 5:
                         self.scale = float(np.median(self.scale_obs))
                     self.hist = [h for h in self.hist if h[0] > old[0]]
+
+    def _scroll(self, dx, dy):
+        """小地圖的內容移了 (dx, dy) 像素：學到的地形、記住的位置（目標、走不到的地方、薩滿）都跟著移"""
+        for k in ("bg", "seen", "visit", "block", "bumpc"):
+            a = getattr(self, k, None)
+            if a is not None:
+                setattr(self, k, _shift(a, dy, dx))
+        self.obst, self.route_cache = None, None
+        if self.pos is not None:
+            self.pos = (self.pos[0] + dx, self.pos[1] + dy)
+        for t in self.trail:
+            t[1] += dx
+            t[2] += dy
+        self.hist = [(h[0], h[1] + dx, h[2] + dy) + tuple(h[3:]) for h in self.hist]
+        if self.goal is not None:
+            self.goal = (self.goal[0] + dx, self.goal[1] + dy) + tuple(self.goal[2:])
+        self.goal_path = None
+        self.banned = [(x + dx, y + dy, u) for x, y, u in self.banned]
+        self.hunt_ban = [(x + dx, y + dy, u) for x, y, u in self.hunt_ban]
+        self.chest_pts = [(x + dx, y + dy) for x, y in self.chest_pts]
+        self.magnet_pts = [(x + dx, y + dy) for x, y in self.magnet_pts]
+        self.portraits = [(p[0] + dx, p[1] + dy) + tuple(p[2:]) for p in self.portraits]
+        for s in self.shamans:
+            s["x"] += dx
+            s["y"] += dy
+        self.hunt_path, self.hunt_path_t = None, 0.0
+        if self.arena is not None:
+            x0, y0, x1, y1 = self.arena
+            self.arena = (x0 + dx, y0 + dy, x1 + dx, y1 + dy)
+        self.arena_obs = [(o[0] + dx, o[1] + dy, o[2] + dx, o[3] + dy) for o in self.arena_obs]
+        if self.throne is not None:
+            self.throne = (self.throne[0] + dx, self.throne[1] + dy)
+        self.throne_obs = [(o[0], o[1] + dx, o[2] + dy) for o in self.throne_obs]
+        self.stats["scroll"] += 1
+
+    def _track_shamans(self, now):
+        """這次看到的大頭照跟記住的對起來：新的才報「出現了」；在小地圖裡面卻連續幾次都沒看到 → 不見了
+        （不見之前自己就在旁邊 → 算打掉了）。捲到小地圖外面的照樣記著"""
+        H, W = self.bg.shape[:2] if self.bg is not None else (MM_REF, MM_REF)
+        pos = self.pos if self.pos is not None and now - self.pos_t < 1.0 else None
+        for p in self.portraits:
+            s = min(self.shamans, key=lambda s: math.hypot(s["x"] - p[0], s["y"] - p[1]), default=None)
+            if s is not None and math.hypot(s["x"] - p[0], s["y"] - p[1]) < 10 and s.get("seen_t") != now:
+                s.update(x=p[0], y=p[1], seen_t=now, miss=0)
+            else:
+                self.shamans.append({"x": p[0], "y": p[1], "kind": p[3], "seen_t": now, "miss": 0, "near_t": None})
+                self.stats["shaman_seen"] += 1
+                self.log(f"小地圖：{SHAMAN_NAME[p[3]]}出現了（地圖上有 {len(self.portraits)} 個）")
+        m = W * PORTRAIT_R + 2          # 太靠邊的大頭照本來就認不出來
+        keep = []
+        for s in self.shamans:
+            if pos is not None and math.hypot(s["x"] - pos[0], s["y"] - pos[1]) < SHAMAN_KILL_R:
+                s["near_t"] = now
+            if s["seen_t"] == now:
+                keep.append(s)
+                continue
+            if not (0 <= s["x"] < W and 0 <= s["y"] < H):
+                if now - s["seen_t"] < 180:     # 捲到小地圖外面了：還在，只是看不到
+                    keep.append(s)
+                continue
+            s["miss"] += 1
+            edge = not (m <= s["x"] < W - m and m <= s["y"] < H - m)    # 在邊邊只露出一半，本來就不一定認得出來
+            if s["miss"] < SHAMAN_MISS * (3 if edge else 1):
+                keep.append(s)
+                continue
+            if s["near_t"] is not None and now - s["near_t"] < 8:
+                self.stats["shaman_down"] += 1
+                self.log(f"小地圖：{SHAMAN_NAME[s['kind']]}的圖示消失了（打掉了，這局第 {self.stats['shaman_down']} 個）")
+        self.shamans = keep
+        if self.hunt is not None and not any(s is self.hunt for s in keep):
+            self.hunt, self.hunt_path = None, None
 
     # ---------- 被牆圍起來的場地 ----------
     def _update_arena(self, now):
@@ -1069,40 +1275,38 @@ class MiniMap:
         if self.pos is None or now - self.pos_t > 1.0:
             return None
         px, py = self.pos
-        name = {"totem": "薩滿圖騰", "caster": "薩滿施法者"}
         self.hunt_ban = [b for b in self.hunt_ban if b[2] > now]
-        cands = [p for p in self.portraits
-                 if not any(math.hypot(p[0] - bx, p[1] - by) < 8 for bx, by, _u in self.hunt_ban)]
+        cands = [s for s in self.shamans
+                 if not any(math.hypot(s["x"] - bx, s["y"] - by) < 8 for bx, by, _u in self.hunt_ban)]
         h = self.hunt
-        if h is not None:
-            same = [p for p in cands if math.hypot(p[0] - h["x"], p[1] - h["y"]) < 7]
-            if same:
-                p = min(same, key=lambda p: math.hypot(p[0] - h["x"], p[1] - h["y"]))
-                h["x"], h["y"], h["seen_t"] = p[0], p[1], now
-            elif now - h["seen_t"] > 2.5:
-                if math.hypot(h["x"] - px, h["y"] - py) < 16:
-                    self.stats["shaman_down"] += 1
-                    self.log(f"小地圖：{name[h['kind']]}的圖示消失了（打掉了，這局第 {self.stats['shaman_down']} 個）")
-                h = self.hunt = None
-                self.hunt_path = None
+        if h is not None and not any(s is h for s in cands):
+            h = self.hunt = None
+            self.hunt_path = None
         if h is None:
             if not cands:
                 return None
-            p = min(cands, key=lambda p: math.hypot(p[0] - px, p[1] - py))
-            h = self.hunt = {"x": p[0], "y": p[1], "kind": p[3], "seen_t": now, "best": None, "best_t": now,
-                             "near_t": None, "spin": 1.0}
+            h = self.hunt = min(cands, key=lambda s: math.hypot(s["x"] - px, s["y"] - py))
+            h.update(best=None, best_t=now, ring_t=None, spin=h.get("spin", 1.0), call_t=now)
             self.hunt_path, self.hunt_path_t = None, 0.0
-            self.stats["shaman_seen"] += 1
-            self.log(f"小地圖：{name[p[3]]}出現了（地圖上有 {len(self.portraits)} 個）→ 過去打掉它"
-                     "（不打掉會一直放紫色的範圍技）")
+            if not h.get("hunted"):
+                h["hunted"] = True
+                self.stats["shaman_hunt"] += 1
+                self.log(f"小地圖：過去打{SHAMAN_NAME[h['kind']]}（不打掉會一直放紫色的範圍技）")
+        # 中間停下來去做別的（躲預警、選單、頭目戰）的時間不算：「走不過去」「打太久」只看真的在追的時間
+        gap = now - h.get("call_t", now)
+        if gap > 1.0:
+            h["best_t"] += gap
+            if h.get("ring_t") is not None:
+                h["ring_t"] += gap
+        h["call_t"] = now
         gx, gy = h["x"], h["y"]
         dist = math.hypot(gx - px, gy - py)
         if dist <= HUNT_NEAR:
-            if h["near_t"] is None:
-                h["near_t"] = now
-            elif now - h["near_t"] > HUNT_GIVEUP:
+            if h["ring_t"] is None:
+                h["ring_t"] = now
+            elif now - h["ring_t"] > HUNT_GIVEUP:
                 self.hunt_ban.append((gx, gy, now + 45))
-                self.log(f"小地圖：{name[h['kind']]}打了 {int(HUNT_GIVEUP)} 秒圖示還在 → 先去別的地方，等一下再回來")
+                self.log(f"小地圖：{SHAMAN_NAME[h['kind']]}打了 {int(HUNT_GIVEUP)} 秒圖示還在 → 先去別的地方，等一下再回來")
                 self.hunt, self.hunt_path = None, None
                 return None
             # 在旁邊繞圈（站著不動最容易被範圍技打中）：沿著圓周走，太遠就往裡靠、太近就往外
@@ -1117,7 +1321,7 @@ class MiniMap:
             k = max(-1.0, min(1.0, (dist - HUNT_RING) / HUNT_RING))
             d = _norm((tx - k * rx, ty - k * ry))
             return (d, dist, h["kind"]) if d is not None else None
-        h["near_t"] = None
+        h["ring_t"] = None
         if self.hunt_path is None or now - self.hunt_path_t > 1.2:
             obst = self._obstacles(now).copy()
             H, W = obst.shape
@@ -1136,7 +1340,7 @@ class MiniMap:
         elif now - h["best_t"] > HUNT_STALL:
             self.hunt_ban.append((gx, gy, now + 40))
             self.stats["unreach"] += 1
-            self.log(f"小地圖：{name[h['kind']]}走不過去 → 先跳過這一個")
+            self.log(f"小地圖：{SHAMAN_NAME[h['kind']]}走不過去 → 先跳過這一個")
             self.hunt, self.hunt_path = None, None
             return None
         if not path:        # 小地圖上找不到路（地形還沒學完）→ 直接朝它走，走不動會自己跳過

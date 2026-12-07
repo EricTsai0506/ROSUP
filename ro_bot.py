@@ -118,7 +118,7 @@ def _new_mss():
     return mss.MSS() if hasattr(mss, "MSS") else mss.mss()
 
 
-VERSION = "1.6.25"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
+VERSION = "1.6.26"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
 FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "bot_config.json")
@@ -407,6 +407,8 @@ DEFAULT_CONFIG = {
         "purple_dodge": True,        # 躲紫色預警（加強選項「薩滿施法者／圖騰」的整排斜線、圓圈；平常撿東西時也躲）
         "shaman_hunt": True,         # 小地圖上出現薩滿圖騰／施法者的大頭照 → 先過去打掉（不打掉會一直放紫色範圍技）
         "shaman_hunt_min_hp": 0.3,   # HP 低於這個比例先不去打（先繞圈躲、等回血），回到 0.45 以上再去
+        "shaman_hunt_boss": True,    # 一般頭目（不是最後的 MVP）在場時也去打薩滿（薩滿是跟頭目一起出現的，放著會一直放紫色範圍技）
+        "shaman_hunt_boss_hp": 0.6,  # 頭目在場時 HP 要在這個比例以上才去打；低於就照常繞圈躲頭目（回到 +10% 再去）
     },
     "browser": {
         "mode": "cdp",
@@ -2591,6 +2593,15 @@ def pinned_check(now, coord, coord_t):
     return False
 
 
+def final_boss(stage, max_timer, timer, mcfg):
+    """現在在場的是不是這一關最後的頭目（MVP）：出現的時間跟這一關記到的最後一隻頭目差不多，
+    或是計時已經開始往下數（MVP 出現後計時改成倒數）"""
+    if timer is not None and max_timer - timer >= 20:
+        return True
+    ts = stage_boss_times(stage, mcfg)
+    return bool(ts) and len(ts) >= 2 and max_timer >= max(ts) - 15
+
+
 def duel_soon(timer, stage, mcfg):
     """這一關的頭目是不是快要離開王座、下場單挑了（照設定的時間，提前幾秒開始準備）"""
     ts = (mcfg.get("duel_times") or {}).get(stage) or []
@@ -2624,6 +2635,16 @@ def kite_release(now, hp, mcfg):
         return False
     return now - GAME.get("mvp_first_t", now) > 90 and now - GAME.get("kite_t0", now) >= 12 \
         and hp[0] >= hp[1] * r
+
+
+def boss_tpl_ok(stage):
+    """畫面上找頭目（BossLocator）目前只有犬妖首領的範本：頭目名字讀得到就看名字，讀不到就看關卡（吉芬原野）。
+    別的頭目不用：哥布靈營地試過，會把打怪的橘紅色爆擊數字當成頭目（一直「頭目貼身」亂閃）"""
+    b = GAME.get("boss_cur") or {}
+    nm = (b.get("name") or "").strip()
+    if nm:
+        return "犬妖" in nm
+    return bool(stage) and "吉芬" in stage
 
 
 def report_boss_start(name, t, hp):
@@ -6028,7 +6049,8 @@ def run(cfg):
                                 crowd_until=0, battle_t0=now, boss_log=[], boss_cur=None, hp_min_pct=None,
                                 kite_hist=[], char_lv=None, boss_end_t=0, boss_end_log=None,
                                 mvp_first_t=0, bar_t=0, bar_hit_t=0, arena_logged=False, duel_t=0,
-                                hunt_t=0, hunt_low=False, purple_dodges=0, purple_logged=False, purple_seen_t=0,
+                                hunt_t=0, hunt_low=False, hunt_boss_low=False, boss_hunt_n=0, boss_hunt_t=0,
+                                boss_hunt_logged=False, purple_dodges=0, purple_logged=False, purple_seen_t=0,
                                 fence=None, fence_n=0, boss_found_logged=False, boss_close_n=0, boss_close_t=0)
                     GAME.pop("crowd_since", None)
                     if dodger:
@@ -6055,8 +6077,9 @@ def run(cfg):
                                 f"頭目貼身 {GAME.get('boss_close_n', 0)} 次")
                             locator.stats = {"seen": 0, "frames": 0}
                         if st_.get("shaman_seen") or GAME.get("purple_dodges"):
-                            log(f"這局薩滿圖騰／施法者：去打了 {st_.get('shaman_seen', 0)} 個、"
-                                f"打掉 {st_.get('shaman_down', 0)} 個；躲紫色預警 {GAME.get('purple_dodges', 0)} 次")
+                            log(f"這局薩滿圖騰／施法者：出現 {st_.get('shaman_seen', 0)} 個、去打了 {st_.get('shaman_hunt', 0)} 個、"
+                                f"打掉 {st_.get('shaman_down', 0)} 個；躲紫色預警 {GAME.get('purple_dodges', 0)} 次"
+                                + (f"；頭目在場時去打 {GAME['boss_hunt_n']} 次" if GAME.get("boss_hunt_n") else ""))
                     else:
                         log(f"這局撞到東西 {bumps} 次")
                     done_ = bool(GAME.get("game_counted")) and now - battle_t0 > 60
@@ -6380,7 +6403,7 @@ def run(cfg):
                 # 頭目在畫面上的位置：貼身就閃（危險區多一圈頭目的身體）、繞圈時遠離牠
                 if dodger is not None:
                     bxy_ = None
-                    if locator is not None and mvp_on and not dry:
+                    if locator is not None and mvp_on and not dry and boss_tpl_ok(mkey):
                         bxy_ = locator.update(frame, now, bst["world"], lc)
                         if bxy_ is not None:
                             bd_ = math.hypot(bxy_[0] - lc[0], bxy_[1] - lc[1])
@@ -6391,7 +6414,7 @@ def run(cfg):
                             if bd_ < _boss.BOSS_R + 40 and now - GAME.get("boss_close_t", 0) > 2.0:
                                 GAME["boss_close_t"] = now
                                 GAME["boss_close_n"] = GAME.get("boss_close_n", 0) + 1
-                    elif locator is not None and not mvp_on and locator.pos is not None:
+                    elif locator is not None and locator.pos is not None:
                         locator.reset()
                     dodger.boss = bxy_
                 if dodge_on:
@@ -6496,15 +6519,41 @@ def run(cfg):
                         dodger.reset_kite()
                     GAME["kite_why"] = kite_why
                 # 薩滿圖騰／施法者（小地圖上的圓形大頭照）：先過去打掉。HP 太低的時候先不去，照下面的繞圈躲
-                # 頭目在場／快出現／決鬥柵欄的時候不去：往薩滿衝等於衝進頭目的攻擊範圍（12/7 14:18 那場就是這樣倒的）
-                if mm_ok and dodger is not None and mcfg.get("shaman_hunt", True) and not hold_on and not duel \
-                        and not mvp_on and kite_why not in BOSS_KITE_WHYS:
+                # 最後的 MVP、決鬥柵欄、頭目快出現／快離開王座的時候不去：往薩滿衝等於衝進頭目的攻擊範圍（12/7 14:18 那場）
+                # 一般頭目在場：薩滿是跟頭目一起出現的，等頭目打完才去的話這段時間一直被紫色範圍技打 → HP 夠多就去
+                hunt_ok_ = mm_ok and dodger is not None and mcfg.get("shaman_hunt", True) and not hold_on and not duel
+                boss_hunt_ = False
+                if hunt_ok_ and (mvp_on or kite_why in BOSS_KITE_WHYS):
+                    boss_hunt_ = mvp_on and mcfg.get("shaman_hunt_boss", True) and \
+                        kite_why in (None, "頭目在場", "頭目在場、在掉血") and \
+                        not final_boss(mkey, GAME.get("max_timer", 0), res.get("timer"), mcfg)
+                    hunt_ok_ = boss_hunt_
+                if hunt_ok_:
                     hp_ = GAME.get("last_hp")
                     pct_ = hp_[0] / hp_[1] if hp_ and hp_[1] else 1.0
                     lo_ = mcfg.get("shaman_hunt_min_hp", 0.3)
                     GAME["hunt_low"] = pct_ < (max(lo_ + 0.15, 0.45) if GAME.get("hunt_low") else lo_)
-                    hd_ = None if GAME["hunt_low"] else mmap.hunt_dir(now)
+                    stop_ = GAME["hunt_low"]
+                    if boss_hunt_:
+                        bh_ = mcfg.get("shaman_hunt_boss_hp", 0.6)
+                        GAME["hunt_boss_low"] = pct_ < (bh_ + 0.1 if GAME.get("hunt_boss_low") else bh_)
+                        stop_ = stop_ or GAME["hunt_boss_low"]
+                    hd_ = None if stop_ else mmap.hunt_dir(now)
+                    if hd_ is not None and hd_[0] is not None and boss_hunt_ and dodger.boss is not None:
+                        # 知道頭目在哪：要往頭目那邊走就先不去（繞圈躲頭目，等一下再去）
+                        bx_, by_ = dodger.boss[0] - lc[0], dodger.boss[1] - lc[1]
+                        bd_ = math.hypot(bx_, by_)
+                        if bd_ < 350 and (bx_ * hd_[0][0] + by_ * hd_[0][1]) / max(bd_, 1.0) > 0.3:
+                            hd_ = None
                     if hd_ is not None and hd_[0] is not None:
+                        if boss_hunt_ and now - GAME.get("boss_hunt_t", 0) > 5:
+                            GAME["boss_hunt_n"] = GAME.get("boss_hunt_n", 0) + 1
+                            if not GAME.get("boss_hunt_logged"):
+                                GAME["boss_hunt_logged"] = True
+                                log("頭目在場，但 HP 還夠 → 先去打薩滿（HP 低於 "
+                                    f"{int(mcfg.get('shaman_hunt_boss_hp', 0.6) * 100)}% 就回去繞圈躲頭目）")
+                        if boss_hunt_:
+                            GAME["boss_hunt_t"] = now
                         GAME["hunt_t"] = now
                         d = dodger.veto(hd_[0], lc)         # 路上有預警就繞一下
                         GAME["move_dir"] = d
