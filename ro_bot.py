@@ -118,7 +118,7 @@ def _new_mss():
     return mss.MSS() if hasattr(mss, "MSS") else mss.mss()
 
 
-VERSION = "1.6.23"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
+VERSION = "1.6.24"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
 FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "bot_config.json")
@@ -400,6 +400,10 @@ DEFAULT_CONFIG = {
         "duel_times": {"哥布靈王座": [180, 360]},   # 頭目離開王座、下場貼身單挑的時間（秒）：快到的時候先停止撿東西、開始繞圈
         "duel_prep_sec": 12,
         "boss_resume_hp": 0.97,      # 頭目一直在場的關卡（打超過 90 秒）：HP 回到這個比例以上就回去撿東西，再掉血再躲
+        "boss_kite_expedition": True,    # 遠征關卡：頭目一出現就繞圈躲（不等掉血；加強選項「更強的首領」幾秒就能扣掉一半血）
+        "fence_kite": True,          # MVP「決鬥」柵欄：在柵欄裡繞圈，不往柵欄撞
+        "fence_radius": 300,         # 柵欄的半徑（畫面像素，截圖量的大約 300～320）
+        "fence_sec": 20,             # 柵欄出現後這麼多秒內都照柵欄走位
         "purple_dodge": True,        # 躲紫色預警（加強選項「薩滿施法者／圖騰」的整排斜線、圓圈；平常撿東西時也躲）
         "shaman_hunt": True,         # 小地圖上出現薩滿圖騰／施法者的大頭照 → 先過去打掉（不打掉會一直放紫色範圍技）
         "shaman_hunt_min_hp": 0.3,   # HP 低於這個比例先不去打（先繞圈躲、等回血），回到 0.45 以上再去
@@ -2225,6 +2229,9 @@ class OcrWatcher(threading.Thread):
                     # 「一大群怪物包圍…」這類事件提示 → 準備跑出包圍
                     if any("包围" in i["n"] or "一大群" in i["n"] for i in items):
                         upd["swarm_t"] = upd["t"]
+                    # MVP 機制「決鬥！柵欄倒下前誰也出不去」：角色身邊圍一圈柵欄，頭目跳進來貼身打
+                    if any(k in i["n"] for i in items for k in ("决斗", "栅", "出不去")):
+                        upd["fence_t"] = upd["t"]
                     # 頭目（MVP）出現：上方有「MVP 名字」和頭目血條
                     for i in items:
                         if "mvp" in i["n"] or (i["n"].startswith("头目") and len(i["n"]) <= 10
@@ -2631,7 +2638,9 @@ def death_cause(now):
     if b is None and GAME.get("boss_log") and now - GAME.get("boss_end_t", 0) < 15:
         b = GAME["boss_log"][-1]
     if b is not None:
-        return "頭目 " + _rep.boss_name(b.get("name"))
+        fc = GAME.get("fence")
+        in_fence = fc is not None and now - fc["start"] < 30
+        return "頭目 " + _rep.boss_name(b.get("name")) + ("（決鬥柵欄裡）" if in_fence else "")
     if now - GAME.get("purple_seen_t", 0) < 8:      # 倒下前幾秒畫面上有紫色預警（薩滿施法者／圖騰的範圍技）
         return "薩滿的紫色範圍技"
     recent = {w for w, t in GAME.get("kite_hist", []) if now - t < 30}
@@ -3510,6 +3519,33 @@ def plan_path(frame, goal, cell=8, start=None, blocked=(), clearance=7, obstacle
                     came[(nx, ny)] = cur
                     heapq.heappush(openq, (ng + math.hypot(gx - nx, gy - ny), (nx, ny)))
     return None
+
+
+BOSS_KITE_WHYS = ("頭目離開王座衝過來了", "頭目快要離開王座了", "決鬥柵欄", "MVP 在場", "頭目在場",
+                  "頭目在場、在掉血", "頭目快出現了")
+
+
+def fence_state(world, mcfg):
+    """MVP 決鬥柵欄：(往柵欄中央的方向, 離中央多遠 0~1.5, 離柵欄幾像素)；沒有柵欄回傳 None。
+    柵欄是以「提示出現時角色的位置」為中心圍起來的 → 用那時候的鏡頭位移（world）當中心"""
+    fc = GAME.get("fence")
+    if not fc or world is None:
+        return None
+    R = float(mcfg.get("fence_radius", 300))
+    vx, vy = fc["c"][0] - world[0], fc["c"][1] - world[1]
+    dist = math.hypot(vx, vy)
+    u = (vx / dist, vy / dist) if dist > 1 else (0.0, 0.0)
+    return u, dist / R, R - dist
+
+
+def fence_ok(v, dist_, world, mcfg):
+    """往 v 走 dist_ 像素以後還在柵欄裡面（留一點距離）嗎"""
+    fc = GAME.get("fence")
+    if not fc or world is None:
+        return True
+    R = float(mcfg.get("fence_radius", 300))
+    nx, ny = world[0] + v[0] * dist_, world[1] + v[1] * dist_
+    return math.hypot(nx - fc["c"][0], ny - fc["c"][1]) <= R * 0.85
 
 
 def arena_kite_dir(d, kd, ar, steer=None):
@@ -6008,7 +6044,8 @@ def run(cfg):
                                 crowd_until=0, battle_t0=now, boss_log=[], boss_cur=None, hp_min_pct=None,
                                 kite_hist=[], char_lv=None, boss_end_t=0, boss_end_log=None,
                                 mvp_first_t=0, bar_t=0, bar_hit_t=0, arena_logged=False, duel_t=0,
-                                hunt_t=0, hunt_low=False, purple_dodges=0, purple_logged=False, purple_seen_t=0)
+                                hunt_t=0, hunt_low=False, purple_dodges=0, purple_logged=False, purple_seen_t=0,
+                                fence=None, fence_n=0)
                     GAME.pop("crowd_since", None)
                     if dodger:
                         dodger.stats['dodge'] = 0
@@ -6026,6 +6063,8 @@ def run(cfg):
                         log(f"這局撞到東西 {bumps} 次；小地圖幫忙轉彎 {st_['steer']} 次、"
                             f"繞路 {st_['reroute']} 次、跳過走不到的東西 {st_['unreach']} 次、"
                             f"帶去撿寶箱／磁鐵 {st_['goals']} 次")
+                        if GAME.get("fence_n"):
+                            log(f"這局 MVP 決鬥柵欄 {GAME['fence_n']} 次")
                         if st_.get("shaman_seen") or GAME.get("purple_dodges"):
                             log(f"這局薩滿圖騰／施法者：去打了 {st_.get('shaman_seen', 0)} 個、"
                                 f"打掉 {st_.get('shaman_down', 0)} 個；躲紫色預警 {GAME.get('purple_dodges', 0)} 次")
@@ -6280,8 +6319,22 @@ def run(cfg):
                     if mm_ok and mmap.boss_away(now):
                         GAME["duel_t"] = now
                 duel = now - GAME.get("duel_t", 0) < 2.5
+                # MVP「決鬥」柵欄：提示字讀到的那一刻，以角色的位置為中心圍了一圈柵欄
+                ft_ = res.get("fence_t", 0)
+                fc_ = GAME.get("fence")
+                if mcfg.get("fence_kite", True) and ft_ and now - ft_ < 4 and (fc_ is None or ft_ > fc_["t"] + 25):
+                    GAME["fence"] = fc_ = {"t": ft_, "start": now, "c": tuple(bst["world"])}
+                    GAME["fence_n"] = GAME.get("fence_n", 0) + 1
+                    hp_ = GAME.get("last_hp")
+                    log("MVP 決鬥：柵欄把角色和頭目圍起來了 → 在柵欄裡面繞圈、閃預警，不往柵欄撞"
+                        + (f"（HP {hp_[0]}/{hp_[1]}）" if hp_ else ""))
+                fence_on = fc_ is not None and now - fc_["start"] < mcfg.get("fence_sec", 20)
+                if fc_ is not None and not fence_on and not fc_.get("end_logged"):
+                    fc_["end_logged"] = True
+                    hp_ = GAME.get("last_hp")
+                    log("決鬥柵欄的時間過了 → 照平常的頭目戰走位" + (f"（HP {hp_[0]}/{hp_[1]}）" if hp_ else ""))
                 if dodger is not None:
-                    dodger.sens = duel      # 單挑時：預警一靠近角色就閃、閃的時候多留一點距離
+                    dodger.sens = duel or fence_on      # 單挑時：預警一靠近角色就閃、閃的時候多留一點距離
                 # 頭目快出現（例如斐揚洞穴 13:40 之後）：停在原地，等鐘出現再躲；頭目死後倒數也不動
                 tcf = cfg["town"]
                 hold = (tcf.get("boss_hold") or {}).get(tcf.get("stage")) \
@@ -6343,6 +6396,10 @@ def run(cfg):
                             v, min(_mmod.LOOK, dist_ / (mmap.scale or _mmod.DEFAULT_SCALE) + 1)) >= min(
                             _mmod.LOOK, dist_ / (mmap.scale or _mmod.DEFAULT_SCALE)) - 0.01
                     ar_ = mmap.arena_state() if mm_ok else None
+                    if fence_on:
+                        ar_ = fence_state(bst["world"], mcfg)
+                        wall0_ = wall_ok
+                        wall_ok = lambda v, dist_: wall0_(v, dist_) and fence_ok(v, dist_, bst["world"], mcfg)
                     # 圍牆場地裡靠近牆的時候：同樣距離的安全點，選往場地中央的那個
                     # 只是因為紫色預警才開著的時候（頭目不在、也沒在繞圈躲）：只躲紫色的，
                     # 不然打怪的橘紅色傷害數字偶爾會被當成紅色預警，撿東西會一直被打斷
@@ -6383,12 +6440,22 @@ def run(cfg):
                     prep_ = mcfg.get("boss_prep_sec", 8)
                     hp_ = GAME.get("last_hp")
                     hp_low_ = bool(hp_ and hp_[1] and hp_[0] < hp_[1] * mcfg.get("boss_kite_hp", 0.85))
+                    exped_ = town_mode(tcf) == "expedition"
+                    tm_now_ = res.get("timer")
+                    # MVP 出現後計時改成 2:00 往下數（之前最多數到 8:59）→ 這是最後的 MVP 戰
+                    final_ = mvp_on and tm_now_ is not None and mt_ - tm_now_ >= 20
                     if duel:
                         kite_why = "頭目離開王座衝過來了"
+                    elif fence_on:
+                        kite_why = "決鬥柵欄"
                     elif duel_soon(mt_, tcf.get("stage") if town_mode(tcf) == "expedition" else None, mcfg):
                         kite_why = "頭目快要離開王座了"
-                    elif mvp_on and mt_ >= mcfg.get("boss_capture_from", 830):
+                    elif mvp_on and (mt_ >= mcfg.get("boss_capture_from", 830) or (exped_ and final_)):
                         kite_why = "MVP 在場"
+                    elif mvp_on and exped_ and mcfg.get("boss_kite_expedition", True) and \
+                            not kite_release(now, hp_, mcfg):
+                        # 遠征（尤其勾了「更強的首領」）：頭目一出現幾秒內就能扣掉一半血 → 不等掉血，一出現就繞圈躲
+                        kite_why = "頭目在場"
                     elif mvp_on and (hp_low_ or (GAME.get("kite_why") == "頭目在場、在掉血"
                                                  and not kite_release(now, hp_, mcfg))):
                         # 一般頭目：滿血時照常撿東西（只躲紅色預警）；開始掉血才不撿、繞圈躲
@@ -6427,7 +6494,9 @@ def run(cfg):
                         dodger.reset_kite()
                     GAME["kite_why"] = kite_why
                 # 薩滿圖騰／施法者（小地圖上的圓形大頭照）：先過去打掉。HP 太低的時候先不去，照下面的繞圈躲
-                if mm_ok and dodger is not None and mcfg.get("shaman_hunt", True) and not hold_on and not duel:
+                # 頭目在場／快出現／決鬥柵欄的時候不去：往薩滿衝等於衝進頭目的攻擊範圍（12/7 14:18 那場就是這樣倒的）
+                if mm_ok and dodger is not None and mcfg.get("shaman_hunt", True) and not hold_on and not duel \
+                        and not mvp_on and kite_why not in BOSS_KITE_WHYS:
                     hp_ = GAME.get("last_hp")
                     pct_ = hp_[0] / hp_[1] if hp_ and hp_[1] else 1.0
                     lo_ = mcfg.get("shaman_hunt_min_hp", 0.3)
@@ -6445,12 +6514,15 @@ def run(cfg):
                     if mm_ok:
                         free_ = lambda v: mmap.free_dist(v, _mmod.LOOK) / _mmod.LOOK
                     ar_ = mmap.arena_state() if mm_ok else None
+                    steer_ = mmap.steer if ar_ is not None else None
+                    if fence_on:            # 柵欄：圓形的場地，中心是柵欄出現時角色的位置
+                        ar_, steer_ = fence_state(bst["world"], mcfg), None
                     kd_ = dodger.kite(lc, now, d, bst["world"], free_,
                                       arena=(ar_[0], ar_[1]) if ar_ is not None else None)
                     if kd_ is not None:
-                        d = arena_kite_dir(d, kd_, ar_, mmap.steer if ar_ is not None else None)
+                        d = arena_kite_dir(d, kd_, ar_, steer_)
                         GAME["move_dir"] = d
-                        if ar_ is not None and not GAME.get("arena_logged"):
+                        if ar_ is not None and not fence_on and not GAME.get("arena_logged"):
                             GAME["arena_logged"] = True
                             log("圍牆場地走位：在場地中間繞圈，靠近牆就往中央拉回來（不會再被擠到牆角）")
                         MOVER.set(d, True, center)
