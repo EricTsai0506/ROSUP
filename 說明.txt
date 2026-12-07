@@ -403,3 +403,10 @@
   - MVP「決鬥！柵欄倒下前誰也出不去」：在柵欄裡繞圈、閃預警，不往柵欄撞。
   - 想關掉：bot_config.json 的 move 裡，boss_kite_expedition、fence_kite 改成 false。
     fence_radius 是柵欄的半徑（預設 300 像素）、fence_sec 是柵欄出現後照柵欄走位幾秒（預設 20）。
+
+
+【MVP 戰：認出頭目（v1.6.25）】
+  - 程式會在畫面上認出犬妖首領（吉芬原野的 MVP），貼身就閃開，繞圈時往遠離牠的方向走。
+  - 「決鬥！柵欄倒下前誰也出不去」不會再被當成結算畫面。
+  - 每局結束會記錄「畫面上找到頭目 N% 的時間、頭目貼身 M 次」。
+  - 想關掉：bot_config.json 的 move 裡，boss_track 改成 false。

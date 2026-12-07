@@ -3,6 +3,7 @@
 全部只看畫面顏色，在本機計算，不碰遊戲資料。
 """
 import math
+import os
 
 import cv2
 import numpy as np
@@ -152,6 +153,85 @@ GAP_R, GAP_FAR, GAP_GAIN = 0.6, 150, 60   # 空隙用的小安全圈（比例）
 PURPLE_MIN = 150      # 畫面上的紫色預警至少這麼多格（縮小後）才算「現在有紫色預警」
 
 
+# ---- 頭目在畫面上的位置（目前是犬妖首領：一大團尖刺狀的橘紅色鬃毛）----
+# 用一張縮小 1/4 的「紅色區域」圖樣去比對（每張畫面約 10 毫秒）。紅色預警（扇形、直線）也是紅的，
+# 靠兩個條件分開：預警是填滿的平面（框裡紅色比例高）、鬃毛有深色條紋（紅色像素的亮度分散）
+BOSS_TPL = "boss_kobold.png"
+BOSS_SCORE, BOSS_FILL_MAX, BOSS_TEX_MIN = 0.62, 0.62, 22
+BOSS_KEEP = 1.2          # 這麼多秒沒再看到 → 當作不知道頭目在哪
+BOSS_JUMP = 350          # 一下子跳超過這麼遠（像素），要連續看到兩次才相信
+BOSS_R = 115             # 頭目身體周圍這麼大的範圍當成危險區（貼身就閃開）
+BOSS_FAR = 420           # 頭目在這個距離內：繞圈時方向要偏向遠離頭目
+BOSS_W = 4.0             # 「遠離頭目」在選方向時的份量（其他項目加起來大約 2～5）
+
+
+class BossLocator:
+    def __init__(self, tpl_path=None):
+        self.tpls = []
+        if tpl_path and os.path.exists(tpl_path):
+            t = cv2.imread(tpl_path, cv2.IMREAD_GRAYSCALE)
+            if t is not None:
+                self.tpls.append(t.astype(np.float32) / 255.0)
+        self.pos = None          # 世界座標（跟鏡頭位移同一套）
+        self.t = 0.0
+        self.cand = None
+        self.stats = {"seen": 0, "frames": 0}
+
+    def reset(self):
+        self.pos, self.t, self.cand = None, 0.0, None
+
+    def _match(self, frame):
+        H, W = frame.shape[:2]
+        small = cv2.resize(frame, (W // DS, H // DS), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        h, sat, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        m = ((h <= 14) | (h >= 176)) & (sat >= 100) & (v >= 90)
+        p = cv2.GaussianBlur(m.astype(np.float32), (0, 0), 0.8)
+        h2, w2 = p.shape
+        p[:int(h2 * 0.16)] = 0                      # 上方的頭目血條、計時器
+        p[int(h2 * 0.85):] = 0                      # 下方的技能列
+        p[:int(h2 * 0.29), int(w2 * 0.81):] = 0     # 小地圖
+        best = None
+        for t in self.tpls:
+            if t.shape[0] >= h2 or t.shape[1] >= w2:
+                continue
+            r = cv2.matchTemplate(p, t, cv2.TM_CCORR_NORMED)
+            _mn, mx, _l, loc = cv2.minMaxLoc(r)
+            if best is None or mx > best[0]:
+                best = (mx, loc, t.shape)
+        if best is None:
+            return None
+        mx, (lx, ly), (th, tw) = best
+        sub = m[ly:ly + th, lx:lx + tw]
+        fill = float(sub.mean())
+        vr = v[ly:ly + th, lx:lx + tw][sub]
+        tex = float(vr.std()) if vr.size > 20 else 0.0
+        if mx < BOSS_SCORE or fill > BOSS_FILL_MAX or tex < BOSS_TEX_MIN:
+            return None
+        return ((lx + tw / 2.0) * DS, (ly + th / 2.0) * DS)
+
+    def update(self, frame, now, world, lc):
+        """回傳頭目在畫面上的位置 (x, y)，不知道就回傳 None"""
+        self.stats["frames"] += 1
+        hit = self._match(frame) if self.tpls else None
+        if hit is not None and world is not None:
+            wp = (hit[0] - lc[0] + world[0], hit[1] - lc[1] + world[1])
+            far = self.pos is not None and now - self.t < 0.6 and \
+                math.hypot(wp[0] - self.pos[0], wp[1] - self.pos[1]) > BOSS_JUMP
+            if far:                                 # 跳太遠：可能是看錯，要再看到一次
+                c = self.cand
+                if c is not None and now - c[1] < 0.6 and math.hypot(wp[0] - c[0][0], wp[1] - c[0][1]) < 120:
+                    self.pos, self.t, self.cand = wp, now, None
+                else:
+                    self.cand = (wp, now)
+            else:
+                self.pos, self.t, self.cand = wp, now, None
+                self.stats["seen"] += 1
+        if self.pos is None or now - self.t > BOSS_KEEP or world is None:
+            return None
+        return (self.pos[0] - world[0] + lc[0], self.pos[1] - world[1] + lc[1])
+
+
 class BossDodge:
     def __init__(self):
         self.hist = []        # (時間, 偏紅程度, 世界座標)
@@ -169,6 +249,7 @@ class BossDodge:
         self.purple_on = True
         self.purple_t = 0.0
         self.purple = None
+        self.boss = None         # 頭目在畫面上的位置（這一張畫面），不知道是 None
 
     def _new_red(self, frame, now, world, lc=None):
         """跟前幾秒「同一塊地面」比較，新變紅的地方（紅色預警剛畫出來）。
@@ -296,6 +377,9 @@ class BossDodge:
 
     def update(self, frame, now, world=None, lc=None):
         m = danger_mask(frame, extra=self._new_red(frame, now, world, lc))
+        if self.boss is not None:       # 頭目身體周圍：貼身就要閃開（牠的近戰、跳躍都打這一圈）
+            m = m.copy()
+            cv2.circle(m, (int(self.boss[0] / DS), int(self.boss[1] / DS)), int(BOSS_R / DS), 1, -1)
         self.mask = m
         self.mask_t = now
         pm = getattr(self, "_pm", None)
@@ -435,8 +519,17 @@ class BossDodge:
             return kd                                 # 剛從卡住的地方退出來：這一小段不改方向
         if stuck and kd is not None:
             self.block_dir(kd, now, 4.0)
+        bu, bnear = None, 0.0
+        if self.boss is not None:       # 頭目在附近：往遠離頭目的方向（越近越重要）
+            bx, by = self.boss[0] - lc[0], self.boss[1] - lc[1]
+            bd = math.hypot(bx, by)
+            if bd < BOSS_FAR:
+                bu = (bx / bd, by / bd) if bd > 1 else (0.0, -1.0)
+                bnear = 1.0 - bd / BOSS_FAR
         need = kd is None or now >= st["next"] or stuck or self._ahead_bad(kd, lc, now) > 0.15 \
-            or (free is not None and free(kd) < 0.45) or self.crowd_dir(kd) > 0.35
+            or (free is not None and free(kd) < 0.45) or self.crowd_dir(kd) > 0.35 \
+            or (bu is not None and now >= st.get("boss_next", 0)
+                and kd[0] * bu[0] + kd[1] * bu[1] > -0.3)
         aw = 0.0
         if arena is not None:
             aw = min(1.0, max(0.0, (arena[1] - ARENA_IN) / (ARENA_EDGE - ARENA_IN)))
@@ -461,15 +554,21 @@ class BossDodge:
                 sc -= 5.0                            # 不擋掉的話會一直往同一個地方撞（頭目就在旁邊打）
             if aw > 0:                               # 圍牆場地：越靠牆越要往中央
                 sc += ARENA_PULL * aw * (v[0] * arena[0][0] + v[1] * arena[0][1])
+            if bu is not None:                       # 遠離頭目（牠會追，繞小圈等於讓牠抄近路）
+                sc -= BOSS_W * (0.4 + bnear) * (v[0] * bu[0] + v[1] * bu[1])
             if base is not None:
                 dot = v[0] * base[0] + v[1] * base[1]
-                # 繞圈：偏好轉 60~120 度的方向；卡住了就偏好往回走
-                sc += (-0.6 * dot) if stuck else (0.5 * (1 - abs(dot - 0.2)))
+                # 繞圈：偏好轉 60~120 度的方向；卡住了就偏好往回走；頭目在附近時不刻意轉彎
+                if stuck:
+                    sc += -0.6 * dot
+                elif bu is None:
+                    sc += 0.5 * (1 - abs(dot - 0.2))
             sc += np.random.uniform(0, 0.3)
             if best is None or sc > best[0]:
                 best = (sc, v)
         st["dir"] = best[1]
         st["next"] = now + np.random.uniform(1.2, 2.5)
+        st["boss_next"] = now + 0.3
         if stuck:
             st["pos"] = []
         return st["dir"]
@@ -509,6 +608,10 @@ class BossDodge:
             ov[big > 0] = (0, 255, 0)
             img = cv2.addWeighted(img, 0.6, ov, 0.4, 0)
         cv2.circle(img, (int(lc[0]), int(lc[1])), CHAR_R, (0, 255, 255), 2)
+        if self.boss is not None:
+            cv2.circle(img, (int(self.boss[0]), int(self.boss[1])), BOSS_R, (255, 255, 0), 3)
+            cv2.putText(img, "BOSS", (int(self.boss[0]) - 30, int(self.boss[1]) - BOSS_R - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2)
         if d is not None:
             cv2.arrowedLine(img, (int(lc[0]), int(lc[1])),
                             (int(lc[0] + d[0] * 80), int(lc[1] + d[1] * 80)), (255, 0, 255), 3)
