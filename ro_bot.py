@@ -118,7 +118,7 @@ def _new_mss():
     return mss.MSS() if hasattr(mss, "MSS") else mss.mss()
 
 
-VERSION = "1.6.26"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
+VERSION = "1.6.27"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
 FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "bot_config.json")
@@ -248,6 +248,10 @@ def chest_variant(name):
 #  預設設定
 # =====================================================================
 GAME_URL = "https://ro-survivors.net/"       # 遊戲網址（2026/12 從 ro-survivors.com 換過來）
+GAME_SITES = (                               # 介面上可以選的遊戲（名稱, 網址）；第一個是預設
+    ("RO Survivors", GAME_URL),
+    ("Novice Survivors", "https://game.survivors-ro.fun/"),
+)
 OLD_GAME_URLS = ("https://ro-survivors.com", "http://ro-survivors.com",
                  "https://www.ro-survivors.com", "http://www.ro-survivors.com")
 
@@ -5682,6 +5686,30 @@ def stats_text():
     return f"{head}｜{n} 場｜每小時 {gph:.1f} 場｜平均每場 {int(avg // 60)}:{int(avg % 60):02d}"
 
 
+def url_host(url):
+    """網址的主機名稱（小寫），例如 https://ro-survivors.net/ → ro-survivors.net"""
+    from urllib.parse import urlparse
+    try:
+        return (urlparse((url or "").strip()).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def game_url(bcfg):
+    """設定裡選的遊戲網址（沒填就用預設）"""
+    return (bcfg.get("url") or "").strip() or GAME_URL
+
+
+def connect_game(bc, port, bcfg):
+    """連到遊戲用的 Edge 裡的遊戲分頁；開著的是另一個遊戲就先換過去"""
+    url = game_url(bcfg)
+    try:
+        bc.ensure_url(port, url, [u for _n, u in GAME_SITES] + list(OLD_GAME_URLS), log=log)
+    except Exception as e:
+        log(f"換遊戲網址失敗：{e}")
+    return bc.CdpPage(port, url_host(url), log=log)
+
+
 def restart_edge(bcfg, old_page):
     """定時重開遊戲用的 Edge：關掉 → 重新開 → 重新連線。回傳新的連線；失敗回傳 None"""
     import browser_cdp as bc
@@ -5694,20 +5722,20 @@ def restart_edge(bcfg, old_page):
     if not bc.close_browser(port):
         log("Edge 沒有關掉，這次先不重開，繼續用原本的")
         try:
-            return bc.CdpPage(port, "ro-survivors", log=log)
+            return connect_game(bc, port, bcfg)
         except Exception as e:
             log(f"重新連線失敗：{e}")
             return None
     time.sleep(3)          # 等 Edge 完全結束（設定檔解除鎖定）
     exe = bc.find_edge(bcfg.get("edge_path", ""))
-    if not bc.launch_browser(exe, bcfg.get("url") or GAME_URL, port,
+    if not bc.launch_browser(exe, game_url(bcfg), port,
                              os.path.join(BASE_DIR, "edge_profile"),
                              tuple(bcfg.get("window_size", [1280, 960])), log=log):
         return None
     page = None
     for _ in range(30):
         try:
-            page = bc.CdpPage(port, "ro-survivors", log=log)
+            page = connect_game(bc, port, bcfg)
             break
         except Exception:
             time.sleep(1)
@@ -5757,11 +5785,11 @@ def run(cfg):
         import browser_cdp as bc
         exe = bc.find_edge(bcfg.get("edge_path", ""))
         profile = os.path.join(BASE_DIR, "edge_profile")
-        if not bc.launch_browser(exe, bcfg.get("url") or GAME_URL,
+        if not bc.launch_browser(exe, game_url(bcfg),
                                  int(bcfg.get("port", 9229)), profile,
                                  tuple(bcfg.get("window_size", [1280, 960])), log=log):
             return
-        page = bc.CdpPage(int(bcfg.get("port", 9229)), "ro-survivors", log=log)
+        page = connect_game(bc, int(bcfg.get("port", 9229)), bcfg)
         IO = CdpIO(page)
         page.frame_interval = PERF["frame"]
         edge_t0 = time.time()

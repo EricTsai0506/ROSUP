@@ -140,6 +140,8 @@ class App:
         c = self.cfg
         c["window_title"] = self.v_title.get().strip()
         c.setdefault("browser", {})["mode"] = self.v_mode.get() or "cdp"
+        if getattr(self, "sites", None):
+            c["browser"]["url"] = self.site_url()
         c["browser"]["lock_window_size"] = self.v_lockwin.get()
         c.setdefault("perf", {})["level"] = self.v_perf.get()
         try:
@@ -288,10 +290,21 @@ class App:
                         variable=self.v_mode).pack(side="left", padx=6)
         ef = ttk.Frame(f1)
         ef.grid(row=12, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        ttk.Button(ef, text="開啟遊戲用的 Edge", command=self.open_game_edge).pack(side="left")
-        ttk.Button(ef, text="Edge 效能設定", command=self.open_edge_settings).pack(side="left",
-                                                                              padx=4)
-        ttk.Label(ef, text="第一次請在裡面登入遊戲；不要縮到最小",
+        # 要玩哪一個遊戲（網址）：背景模式開 Edge 時打開這個網址；Edge 已經開著另一個遊戲就換過去
+        gsf = ttk.Frame(ef)
+        gsf.pack(side="top", fill="x")
+        ttk.Label(gsf, text="要玩的遊戲：").pack(side="left")
+        self.v_site = tk.StringVar()
+        self.site_box = ttk.Combobox(gsf, textvariable=self.v_site, state="readonly", width=38)
+        self.site_box.pack(side="left")
+        self.site_box.bind("<<ComboboxSelected>>", lambda e: self.site_changed())
+        ttk.Label(gsf, text="掛機中要換：先停止再開始", foreground="#666").pack(side="left", padx=6)
+        ebf = ttk.Frame(ef)
+        ebf.pack(side="top", fill="x", pady=(4, 0))
+        ttk.Button(ebf, text="開啟遊戲用的 Edge", command=self.open_game_edge).pack(side="left")
+        ttk.Button(ebf, text="Edge 效能設定", command=self.open_edge_settings).pack(side="left",
+                                                                               padx=4)
+        ttk.Label(ebf, text="第一次請在裡面登入遊戲；不要縮到最小",
                   foreground="#666").pack(side="left", padx=6)
         self.v_perf = tk.StringVar(value="normal")
         pff = ttk.Frame(f1)
@@ -599,9 +612,34 @@ class App:
             fit()
             self.root.after(200, fit)
 
+    @staticmethod
+    def _same_url(a, b):
+        return (a or "").strip().rstrip("/").lower() == (b or "").strip().rstrip("/").lower()
+
+    def site_choices(self, cur_url):
+        """選單上的遊戲：內建的幾個＋設定檔裡自己填的網址（不在清單上的話）。回傳 [(顯示文字, 網址)]"""
+        out = [(f"{n}（{rb.url_host(u)}）", u) for n, u in rb.GAME_SITES]
+        if cur_url and not any(self._same_url(cur_url, u) for _t, u in out):
+            out.append((f"其他：{cur_url}", cur_url))
+        return out
+
+    def site_url(self):
+        """選單上選的遊戲網址"""
+        t = self.v_site.get()
+        return next((u for x, u in getattr(self, "sites", []) if x == t), "") or rb.GAME_URL
+
+    def site_changed(self):
+        if self.thread is not None and self.thread.is_alive() and \
+                not self._same_url(self.site_url(), getattr(self, "run_url", "")):
+            messagebox.showinfo(APP_TITLE, "掛機中換遊戲要先按「停止」，再按「開始」才會換過去。")
+
     def fill_from_cfg(self):
         c = self.cfg
         self.v_title.set(c.get("window_title", ""))
+        cur_ = rb.game_url(c.get("browser", {}))
+        self.sites = self.site_choices(cur_)
+        self.site_box.config(values=[t for t, _u in self.sites])
+        self.v_site.set(next((t for t, u in self.sites if self._same_url(u, cur_)), self.sites[0][0]))
         self.v_mode.set(c.get("browser", {}).get("mode", "screen"))
         self.v_lockwin.set(c.get("browser", {}).get("lock_window_size", True))
         self.v_perf.set(c.get("perf", {}).get("level", "normal"))
@@ -807,6 +845,7 @@ class App:
         self.save_cfg(quiet=True)
         cfg = json.loads(json.dumps(self.cfg))
         self._live_sig = json.dumps(self.cfg, sort_keys=True, ensure_ascii=False)
+        self.run_url = rb.game_url(cfg.get("browser", {}))
         rb.CONTROL.update(stop=False, toggle_pause=False, paused=False)
         self.b_start.config(state="disabled")
         self.b_pause.config(state="normal")
@@ -935,15 +974,20 @@ class App:
     def open_game_edge(self):
         self.save_cfg(quiet=True)
         b = self.cfg.get("browser", {})
+        busy = self.thread is not None and self.thread.is_alive()
 
         def work():
             try:
                 import browser_cdp as bc
                 exe = bc.find_edge(b.get("edge_path", ""))
-                bc.launch_browser(exe, b.get("url") or rb.GAME_URL,
-                                  int(b.get("port", 9229)),
-                                  os.path.join(rb.BASE_DIR, "edge_profile"),
-                                  tuple(b.get("window_size", [1280, 960])), log=rb.log)
+                url = rb.game_url(b)
+                port = int(b.get("port", 9229))
+                if bc.launch_browser(exe, url, port, os.path.join(rb.BASE_DIR, "edge_profile"),
+                                     tuple(b.get("window_size", [1280, 960])), log=rb.log):
+                    if busy:
+                        return          # 掛機中不換網址（會打斷正在玩的那一局）
+                    bc.ensure_url(port, url, [u for _n, u in rb.GAME_SITES] + list(rb.OLD_GAME_URLS),
+                                  log=rb.log)
             except Exception as e:
                 rb.log(f"開啟 Edge 失敗：{e}")
         threading.Thread(target=work, daemon=True).start()
@@ -956,7 +1000,7 @@ class App:
             if bc.open_settings(exe, os.path.join(rb.BASE_DIR, "edge_profile")):
                 messagebox.showinfo(APP_TITLE, "已在遊戲用的 Edge 開啟「系統與效能」設定。\n\n"
                                     "請把「效率模式」關掉，\n"
-                                    "並在「睡眠索引標籤」的例外清單加入 ro-survivors.net，\n"
+                                    f"並在「睡眠索引標籤」的例外清單加入 {rb.url_host(rb.game_url(b))}，\n"
                                     "避免切到其他程式時遊戲變慢。")
             else:
                 messagebox.showwarning(APP_TITLE, "找不到 Edge（msedge.exe）")

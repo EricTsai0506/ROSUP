@@ -1,3 +1,10 @@
+v1.6.27 可以選要玩哪一個遊戲（RO Survivors／Novice Survivors）
+
+- 「基本」頁多了「要玩的遊戲」選單：RO Survivors（ro-survivors.net，預設）或 Novice Survivors（game.survivors-ro.fun）
+- 開始掛機或按「開啟遊戲用的 Edge」時，會打開選的那個遊戲；遊戲用的 Edge 已經開著另一個遊戲 → 自動換過去
+- 掛機中要換遊戲：先按停止，再按開始
+- 自動掛機（認畫面、選技能、走位、自動登入）目前是照 RO Survivors 做的，Novice Survivors 那邊很可能認不得，需要再另外調整
+
 v1.6.26 薩滿會過去打了：修好小地圖範圍（哥布靈營地）、頭目在場 HP 夠也去打
 
 - 看 12/7～12/8 哥布靈營地的紀錄：每局薩滿「出現了」報好幾次、真的打掉的只有 2～3 個；小地圖一局「重新載入地形」最多 31 次

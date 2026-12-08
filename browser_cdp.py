@@ -100,6 +100,61 @@ def launch_browser(exe, url, port, profile_dir, size=(1280, 960), log=print):
     return False
 
 
+def url_host(url):
+    """網址的主機名稱（小寫），例如 https://ro-survivors.net/ → ro-survivors.net"""
+    from urllib.parse import urlparse
+    try:
+        return (urlparse((url or "").strip()).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def ensure_url(port, url, known_hosts=(), log=print):
+    """遊戲用的 Edge 已經開著，但開的是另一個遊戲（換了要玩的遊戲）→ 把那個分頁換到 url。換了回傳 True。
+    只換「另一個遊戲」或空白頁；開著別的網站（例如正在登入的頁面）就不動，只提醒"""
+    host = url_host(url)
+    if not host:
+        return False
+    try:
+        pages = [t for t in _http_json(port, "/json/list") if t.get("type") == "page"]
+    except Exception:
+        return False
+    if not pages or any(host in (p.get("url") or "").lower() for p in pages):
+        return False
+    known = [h for h in (url_host(k) if "://" in k else k.lower() for k in known_hosts) if h]
+    blank = ("about:blank", "edge://newtab", "chrome://newtab", "edge://new-tab-page", "chrome://new-tab-page")
+
+    def other_game(u):
+        u = (u or "").lower()
+        return u.startswith(blank) or any(h in url_host(u) for h in known)
+    page = next((p for p in pages if other_game(p.get("url"))), None)
+    if page is None:
+        log(f"遊戲用的 Edge 開的不是 {host}（{pages[0].get('url', '')}）→ 請在那個 Edge 裡打開 {url}")
+        return False
+    import websocket
+    ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=5, suppress_origin=True)
+    try:
+        ws.send(json.dumps({"id": 1, "method": "Page.navigate", "params": {"url": url}}))
+        try:
+            ws.recv()
+        except Exception:
+            pass
+    finally:
+        try:
+            ws.close()
+        except Exception:
+            pass
+    log(f"換遊戲：遊戲用的 Edge 原本開的是 {url_host(page.get('url')) or page.get('url')} → 換到 {url}")
+    for _ in range(20):          # 等網址換過去（/json/list 會更新），之後連線才會選到這個分頁
+        try:
+            if any(host in (p.get("url") or "").lower() for p in _http_json(port, "/json/list")):
+                break
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return True
+
+
 def close_browser(port, timeout=15.0):
     """關掉遊戲用的 Edge（整個瀏覽器，只有遊戲專用的那個設定檔）。關掉了回傳 True"""
     try:
