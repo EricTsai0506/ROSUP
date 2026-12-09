@@ -118,7 +118,7 @@ def _new_mss():
     return mss.MSS() if hasattr(mss, "MSS") else mss.mss()
 
 
-VERSION = "1.6.27"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
+VERSION = "1.6.28"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
 FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "bot_config.json")
@@ -363,6 +363,7 @@ DEFAULT_CONFIG = {
         "banish_rank": 0,            # 卡片排名在前 N 名之外 → 按「放逐」（0 = 不放逐）；技能放逐完才會做
         "prefer_rarity": True,
         "auto": False,               # true = 寶箱直接按遊戲的「自動寶箱」（預設不按，照優先順序選）
+        "auto_from": 0,              # 遊戲時間第幾分鐘起改按遊戲的「自動寶箱」（0 = 不用；前面照優先順序選）
         "think_sec": [0.1, 0.25],
     },
     "move": {
@@ -1672,6 +1673,22 @@ def chest_identify(c):
         if norm(kw) in txt:
             return name
     return None
+
+
+def chest_auto_now(sec):
+    """寶箱現在要不要直接按遊戲的「自動寶箱」：一直按（auto），或遊戲時間到了 auto_from 分鐘以後"""
+    if sec.get("auto", False):
+        return True
+    try:
+        af = float(sec.get("auto_from", 0) or 0)
+    except (TypeError, ValueError):
+        af = 0
+    if af > 0 and GAME.get("max_timer", 0) >= af * 60:
+        if not GAME.get("auto_from_logged"):
+            GAME["auto_from_logged"] = True
+            log(f"遊戲時間過了 {af:g} 分鐘 → 寶箱改按遊戲的「自動寶箱」")
+        return True
+    return False
 
 
 def chest_priority(sec):
@@ -3812,7 +3829,7 @@ def town_ocr(frame, rect, cfg, inp, tst):
         GAME["phase"], GAME["battle_seen"] = "battle", time.time()
         GAME.update(max_timer=0, ending_logged=False, batch_target=None, game_counted=False,
                     maxlv_logged=False, hold_logged=False, bell_ep=None, bells_done=[], bell_count=0,
-                    late_logged=False, focused=set(), focus_off=False, deity_clicks=0, deity_off_until=0,
+                    late_logged=False, auto_from_logged=False, focused=set(), focus_off=False, deity_clicks=0, deity_off_until=0,
                     chest_pick=None, resume_n=0, field_mode=f_mode, field_speed=f_speed)
         mods_s = ("加強選項 " + "、".join(r["name"] or "？" for r in f_mods if r["on"])) if any(r["on"] for r in f_mods) \
             else ("加強選項都沒勾" if f_mods else None)
@@ -4404,13 +4421,13 @@ def handle_menu(kind, sct, rect, cfg, inp, st):
                         full_menus=0,
                         auto_logged=False, chest_reroll_off=False, chest_reroll_fail=0,
                         chest_banish_off=False, chest_banish_fail=0, chest_banish_wait_logged=False,
-                        focused=set(), focus_off=False, late_logged=False)
+                        focused=set(), focus_off=False, late_logged=False, auto_from_logged=False)
         time.sleep(random.uniform(0.8, 1.4))
         return True
 
     sec = cfg[kind]
     name = "升級" if kind == "levelup" else "寶箱"
-    if kind == "chest" and sec.get("auto", False):
+    if kind == "chest" and chest_auto_now(sec):
         ab = next((i for i in items if match(i["text"], "自動寶箱")), None)
         if ab:
             time.sleep(random.uniform(*sec.get("think_sec", [0.2, 0.5])))

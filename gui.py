@@ -196,7 +196,7 @@ class App:
         c["chest"]["prefer_rarity"] = self.v_chest_rarity.get()
         for key_, var_ in (("reroll_rank", self.v_chest_rr), ("banish_rank", self.v_chest_br),
                            ("focus_rank", self.v_chest_fr), ("focus_late_rank", self.v_chest_fr2),
-                           ("late_from", self.v_chest_late)):
+                           ("late_from", self.v_chest_late), ("auto_from", self.v_chest_autofrom)):
             try:
                 c["chest"][key_] = max(0, int(var_.get()))
             except ValueError:
@@ -543,6 +543,11 @@ class App:
         ltf.grid(row=4, column=2, sticky="w")
         ttk.Label(ltf, text="分鐘起改用「後期排名」（0 = 不分前後期）").pack(side="left")
         ttk.Button(ltf, text="後期排名重設成跟前期一樣", command=self.reset_late).pack(side="left", padx=6)
+        self.v_chest_autofrom = tk.StringVar()
+        ttk.Label(rbf, text="遊戲時間第").grid(row=5, column=0, sticky="w")
+        ttk.Spinbox(rbf, from_=0, to=20, width=4, textvariable=self.v_chest_autofrom).grid(row=5, column=1)
+        ttk.Label(rbf, text="分鐘起 → 改按遊戲的「自動寶箱」（0 = 不用；之前照優先順序選）").grid(
+            row=5, column=2, sticky="w")
         ttk.Checkbutton(f4, text="清單以外的寶箱，選卡片等級高的（普通<優良<稀有<史詩<傳說）",
                         variable=self.v_chest_rarity).grid(row=2, column=0, columnspan=2,
                                                            sticky="w")
@@ -681,6 +686,7 @@ class App:
         self.v_chest_fr.set(str(c["chest"].get("focus_rank", 3)))
         self.v_chest_fr2.set(str(c["chest"].get("focus_late_rank", 8)))
         self.v_chest_late.set(str(c["chest"].get("late_from", 7)))
+        self.v_chest_autofrom.set(str(c["chest"].get("auto_from", 0)))
         pri = c["levelup"].get("priority", [])
         ban = c["levelup"].get("banish", [])
         for n in SKILLS:

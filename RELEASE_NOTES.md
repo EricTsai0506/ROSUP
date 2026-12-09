@@ -1,3 +1,9 @@
+v1.6.28 寶箱可以設定「第幾分鐘起改按自動寶箱」
+
+- 「寶箱」頁新增：遊戲時間第 N 分鐘起 → 改按遊戲的「自動寶箱」（0 = 不用；之前照優先順序選）
+- 到時間會記錄一次「遊戲時間過了 N 分鐘 → 寶箱改按遊戲的「自動寶箱」」
+- 原本的「寶箱自動」勾選（整局都按自動寶箱）照舊
+
 v1.6.27 可以選要玩哪一個遊戲（RO Survivors／Novice Survivors）
 
 - 「基本」頁多了「要玩的遊戲」選單：RO Survivors（ro-survivors.net，預設）或 Novice Survivors（game.survivors-ro.fun）
