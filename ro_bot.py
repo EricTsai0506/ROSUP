@@ -118,7 +118,7 @@ def _new_mss():
     return mss.MSS() if hasattr(mss, "MSS") else mss.mss()
 
 
-VERSION = "1.6.28"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
+VERSION = "1.6.29"   # 線上更新用：發新版時改這裡，GitHub 上的標籤要是 v1.0.0 這種格式
 FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "bot_config.json")
@@ -659,6 +659,7 @@ _PAIRS = (
 _PAIRS += " 離离 沒没 欄栏 著着 帳帐 號号 刪删 線线 暫暂 擇择 項项 歡欢 迎迎"
 _PAIRS += " 陽阳 揚扬 楊杨 輪轮 亞亚 嵐岚"   # 地圖名稱（小地圖標題）
 _PAIRS += " 鐘钟 躱躲"                       # 頭目機制「躲到鐘下！」
+_PAIRS += " 誕诞 廠厂 樓楼 關关 閉闭 禮礼 奧奥"   # 聖誕活動（聖誕老人、玩具工廠、工廠 2 樓、查看活動關卡）
 T2S = {}
 for _p in _PAIRS.split():
     if _p[0] != _p[1]:
@@ -1112,7 +1113,18 @@ SLOT_RE = re.compile(r"^(技能|道具)\d{2,}$")
 
 EXPEDITION_STAGES = ["普隆德拉原野", "普隆德拉地下水道", "失事輪", "柏伊亞嵐島", "斐揚森林",
                      "斐揚洞穴", "普隆德拉城",
-                     "吉芬原野", "哥布靈營地", "哥布靈王座", "夢羅克金字塔"]     # 11/30 新增（金字塔遊戲還沒開放）
+                     "吉芬原野", "哥布靈營地", "哥布靈王座", "夢羅克金字塔",     # 11/30 新增（金字塔遊戲還沒開放）
+                     "露天村平原", "玩具工廠", "工廠 2 樓"]                     # 12/12 聖誕活動（找聖誕老人）
+CHRISTMAS_STAGES = ["露天村平原", "玩具工廠", "工廠 2 樓"]   # 這幾關要跟聖誕老人對話 →「查看活動關卡」，不是遠征隊長
+
+
+def is_xmas(tc):
+    """這一場要刷的是聖誕活動的關卡（找聖誕老人）"""
+    return town_mode(tc) == "expedition" and (tc.get("stage") or "") in CHRISTMAS_STAGES
+
+
+def _cjk(t):
+    return re.sub(r"[^\u4e00-\u9fff]", "", t)
 
 
 def stage_of(text):
@@ -1138,7 +1150,7 @@ def stage_in(text):
         return None
     sc = []
     for st_ in EXPEDITION_STAGES:
-        k = norm(st_)
+        k = _cjk(norm(st_))              # 「工廠 2 樓」的數字、空白不算（讀到的字也拿掉了）
         if k in n:
             sc.append((1.0 + len(k) / 100, st_))      # 完整包含：越長越準（地下水道 > 原野）
             continue
@@ -3638,7 +3650,8 @@ _route = {"data": None, "loaded": False}
 def set_route_mode(mode):
     """節慶主持人和遠征隊長各記各的路線"""
     global ROUTE_FILE
-    f = os.path.join(BASE_DIR, "town_route.json" if mode != "expedition" else "town_route_expedition.json")
+    f = os.path.join(BASE_DIR, {"expedition": "town_route_expedition.json",
+                                "santa": "town_route_santa.json"}.get(mode, "town_route.json"))
     if f != ROUTE_FILE:
         ROUTE_FILE = f
         _route.update(data=None, loaded=False)
@@ -3746,7 +3759,20 @@ TOWN_ZOOM_SCALE = 0.73                  # 城鎮拉遠視野後，畫面大概�
 
 
 def town_npc_name(tc):
+    if is_xmas(tc):
+        return "聖誕老人"
     return "遠征隊長" if town_mode(tc) == "expedition" else tc.get("npc_name", "節慶主持人")
+
+
+SANTA_FROM_HOST = (-1100.0, -110.0)     # 聖誕老人在節慶主持人的左邊、噴水池左邊（1264 寬、沒拉遠視野時的像素，大概）
+SANTA_FROM_SPAWN = (-610.0, -160.0)     # 聖誕老人離出生點的大概位置（同上，大概）
+
+
+def santa_like(n):
+    """這幾個字像不像「聖誕老人」"""
+    if any(k in n for k in ("持人", "主持", "商人", "匠", "交谈", "对话")):
+        return False
+    return any(k in n for k in ("圣诞", "诞老", "圣涎", "圣延", "诞老人")) or n in ("老人", "圣诞老")
 
 
 def captain_like(n):
@@ -3779,8 +3805,13 @@ def town_ocr(frame, rect, cfg, inp, tst):
     items = ocr(frame, ox, oy)
     apply_pending_town(tc)
     mode = town_mode(tc)
-    set_route_mode(mode)
-    if mode == "expedition":
+    santa = is_xmas(tc)
+    cap = mode == "expedition" and not santa        # 找遠征隊長（隊長專用的讀字、猜位置）
+    set_route_mode("santa" if santa else mode)
+    if santa:
+        kw, name = norm("聖誕"), "聖誕老人"
+        kws = [norm(k) for k in ("聖誕", "誕老", "老人")]
+    elif mode == "expedition":
         kw, name = norm("隊長"), "遠征隊長"
         kws = [norm(k) for k in ("隊長", "遠征", "征隊", "長交", "隧長", "际長", "征长")]
     else:
@@ -3840,6 +3871,24 @@ def town_ocr(frame, rect, cfg, inp, tst):
         tst.pop("mods", None)
         return "acted"
 
+    # 聖誕老人的對話框：「查看活動關卡／禮物商店／關於活動／我晚點再來」
+    if norm("查看活動關卡") in joined or (norm("禮物商店") in joined and norm("我晚點再來") in joined):
+        if santa:
+            b = next((i for i in items if norm("查看活動") in i["n"]), None)
+            if b is not None:
+                click(b, "查看活動關卡")
+                tst["cooldown_until"] = time.time() + 1.5
+                return "acted"
+        else:
+            b = next((i for i in items if norm("晚點再來") in i["n"]), None)
+            log("跟聖誕老人對話了（這一場不是聖誕活動）→ 按「我晚點再來」")
+            if b is not None:
+                click(b, "我晚點再來")
+            else:
+                inp.press("escape")
+            tst["cooldown_until"] = time.time() + 1.5
+            return "acted"
+
     # 節慶活動視窗 → 開始遊戲（先用按鈕外觀找，再用文字，最後用固定位置）
     start_txt = next((i for i in items if match(i["text"], tc["start_button"])
                       and not match(i["text"], "開始遊戲！")), None)
@@ -3887,7 +3936,7 @@ def town_ocr(frame, rect, cfg, inp, tst):
     hints = [j for j in items if j["n"] in ("空格", "空白") or "space" in j["n"]]
 
     def is_prompt(i):
-        named = kw in i["n"] or (mode == "expedition" and "长" in i["n"] and not any(
+        named = kw in i["n"] or (santa and santa_like(i["n"])) or (cap and "长" in i["n"] and not any(
             k in i["n"] for k in ("持人", "主持", "商人", "克")))
         if not (named and i["cy"] - oy > H * 0.55 and abs(i["cx"] - ox - W / 2) < W * 0.3):
             return False
@@ -3908,7 +3957,7 @@ def town_ocr(frame, rect, cfg, inp, tst):
             y1 = int(min(H, sp["y"] - oy + sp["h"] + 20))
             zt = " ".join(i["n"] for i in ocr(frame[y0:y1, x0:x1], ox + x0, oy + y0, scale=1.5,
                                               min_score=0.3))
-            if mode == "expedition":
+            if cap:
                 # 「與隊長交談」的「隊」常讀錯：有「長」、又不是主持人／商人／鐵匠就算
                 if "持人" not in zt and "主持" not in zt and "商人" not in zt and "克" not in zt \
                         and (any(k in zt for k in kws) or "长" in zt):
@@ -3941,7 +3990,7 @@ def town_ocr(frame, rect, cfg, inp, tst):
 
     # 主持人頭上的名字：字數跟名字差不多（聊天訊息、提示句子那種長句不算）
     def label_ok(i):
-        hit = captain_like(i["n"]) if mode == "expedition" else any(k in i["n"] for k in kws)
+        hit = santa_like(i["n"]) if santa else captain_like(i["n"]) if cap else any(k in i["n"] for k in kws)
         # 聊天框（左下）和最上面的按鈕列不是 NPC 名字
         rx, ry = (i["cx"] - ox) / W, (i["cy"] - oy) / H
         if ry < 0.08 or (ry > 0.84 and rx < 0.42):
@@ -3950,7 +3999,7 @@ def town_ocr(frame, rect, cfg, inp, tst):
             and len(i["n"]) <= len(norm(name)) + 3 \
             and not any(norm(k) in i["n"] for k in ("交談", "對話", "空格", "空白"))
     labels = [i for i in items if label_ok(i)]
-    if mode == "expedition":
+    if mode == "expedition":           # （聖誕老人也用得到：照主持人的位置推算）
         # 順便記住節慶主持人在哪：隊長就在他左下方，名字讀不到時可以照這個位置走過去
         hl = next((i for i in items if ("持人" in i["n"] or "主持" in i["n"]) and len(i["n"]) <= 7
                    and not any(norm(k) in i["n"] for k in ("交談", "對話", "空格", "空白"))
@@ -3966,7 +4015,7 @@ def town_ocr(frame, rect, cfg, inp, tst):
         labels = [i for i in ocr(frame[y0:y1, x0:x1], ox + x0, oy + y0, scale=1.5, min_score=0.3)
                   if label_ok(i)]
         if not labels and mode == "expedition":
-            # 隊長的名字比較難讀，再放大一點讀一次
+            # 隊長、聖誕老人的名字比較難讀，再放大一點讀一次
             labels = [i for i in ocr(frame[y0:y1, x0:x1], ox + x0, oy + y0, scale=2.5, min_score=0.3)
                       if label_ok(i)]
     if labels:
@@ -4156,7 +4205,7 @@ def town_step(frame, rect, cfg, inp, tst):
     if not tst.get("zoom_done"):
         tst["zoom_done"] = True
         zn = int(tc.get("zoom_out", 10) or 0)
-        if zn and town_mode(tc) == "expedition":
+        if zn and town_mode(tc) == "expedition" and not is_xmas(tc):
             # 隊長就在出生點旁邊，不用拉遠；拉遠後名字太小反而讀不到
             zn = 0
         if zn and tc.get("click_move", True):
@@ -4213,20 +4262,24 @@ def town_step(frame, rect, cfg, inp, tst):
             H_, W_ = frame.shape[:2]
             k = W_ / 1264.0 * (TOWN_ZOOM_SCALE if tst.get("zoomed") else 1.0)
             hw = tst.get("host_w")
+            xm_ = is_xmas(tc)
+            fh_, fs_ = (SANTA_FROM_HOST, SANTA_FROM_SPAWN) if xm_ else (CAPTAIN_FROM_HOST, CAPTAIN_FROM_SPAWN)
             if hw is not None:
                 tst["cap_guess"] = True
-                npc_w = tst["npc_world"] = (hw[0] + CAPTAIN_FROM_HOST[0] * k, hw[1] + CAPTAIN_FROM_HOST[1] * k)
-                log("還沒讀到遠征隊長的名字 → 照節慶主持人的位置推算（隊長在他左下方），先走過去")
+                npc_w = tst["npc_world"] = (hw[0] + fh_[0] * k, hw[1] + fh_[1] * k)
+                log("還沒讀到聖誕老人的名字 → 照節慶主持人的位置推算（在噴水池左邊），先走過去" if xm_ else
+                    "還沒讀到遠征隊長的名字 → 照節慶主持人的位置推算（隊長在他左下方），先走過去")
             elif now - t0 > 4 and tst.get("fresh"):
                 tst["cap_guess"] = True
-                npc_w = tst["npc_world"] = (CAPTAIN_FROM_SPAWN[0] * k, CAPTAIN_FROM_SPAWN[1] * k)
-                log("還沒讀到遠征隊長的名字 → 先往隊長平常站的位置走（出生點右下方）")
+                npc_w = tst["npc_world"] = (fs_[0] * k, fs_[1] * k)
+                log("還沒讀到聖誕老人的名字 → 先往他平常站的位置走（噴水池左邊）" if xm_ else
+                    "還沒讀到遠征隊長的名字 → 先往隊長平常站的位置走（出生點右下方）")
         if town_mode(tc) == "expedition" and not tst.get("cap_snap") \
                 and now - tst.get("cap_t0", now) > 25:
             tst["cap_snap"] = True
             try:
                 save_snapshot(frame, "captain_lost")
-                log("找遠征隊長找了 25 秒還沒看到 → 畫面存在 logs\\captain_lost_*.jpg，可以傳給開發者看")
+                log(f"找{town_npc_name(tc)}找了 25 秒還沒看到 → 畫面存在 logs\\captain_lost_*.jpg，可以傳給開發者看")
             except Exception:
                 pass
         if npc_w is None and not tst.get("guess_used") and tc.get("learn_route", True) \
@@ -5376,6 +5429,18 @@ def handle_expedition(frame, items, rect, cfg, inp):
         return True
 
     stage = tc.get("stage") or EXPEDITION_STAGES[0]
+    xwin = any(norm("聖誕活動") in i["n"] for i in items if i["cy"] - oy < H * 0.15)
+    if xwin != (stage in CHRISTMAS_STAGES) and (xwin or any(
+            stage_in(i["text"]) and stage_in(i["text"]) not in CHRISTMAS_STAGES for i in _rows_joined(items))):
+        # 聖誕活動要找聖誕老人、遠征關卡要找遠征隊長：開錯視窗 → 關掉重找
+        log(("開到聖誕活動的視窗，這一場要刷遠征「" if xwin else "開到遠征隊長的視窗，這一場要刷聖誕活動「")
+            + stage + "」→ 關閉")
+        if close:
+            click(close, "關閉")
+        else:
+            inp.press("escape")
+        time.sleep(1.0)
+        return True
     if time.time() - EXP.get("t", 0) > 60:          # 新的一次選關
         fails = EXP.get("fails", 0)
         EXP.clear()

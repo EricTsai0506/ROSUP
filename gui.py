@@ -209,8 +209,8 @@ class App:
         c["debug_snapshots"] = self.v_snap.get()
         c["town"]["learn_route"] = self.v_route.get()
         st_ = self.v_stage.get()
-        if st_.startswith("遠征："):
-            c["town"]["mode"], c["town"]["stage"] = "expedition", st_[len("遠征："):]
+        if st_.startswith("遠征：") or st_.startswith("聖誕活動："):
+            c["town"]["mode"], c["town"]["stage"] = "expedition", st_.split("：", 1)[1]
         else:
             c["town"]["mode"] = "festival"
         c["town"]["difficulty"] = next((k for k, v in self.DIFF_CHOICES.items() if v == self.v_diff.get()),
@@ -368,7 +368,8 @@ class App:
         ttk.Button(af, text="輸入序號", command=self.show_activate).pack(side="right")
         sf = ttk.LabelFrame(f1, text="刷哪一關", padding=6)
         sf.grid(row=15, column=0, columnspan=2, sticky="ew", pady=(6, 0))
-        self.STAGE_CHOICES = ["節慶主持人（原本的關卡）"] + [f"遠征：{x}" for x in rb.EXPEDITION_STAGES]
+        self.STAGE_CHOICES = ["節慶主持人（原本的關卡）"] + \
+            [f"{'聖誕活動' if x in rb.CHRISTMAS_STAGES else '遠征'}：{x}" for x in rb.EXPEDITION_STAGES]
         self.DIFF_CHOICES = {"keep": "不調整（照遊戲目前的設定）", "min": "最簡單", "max": "最難"}
         self.v_stage = tk.StringVar(value=self.STAGE_CHOICES[0])
         self.v_diff = tk.StringVar(value=self.DIFF_CHOICES["keep"])
@@ -657,7 +658,8 @@ class App:
         self.v_loop.set(c["result"]["enabled"] and c["lobby"]["enabled"] and c["town"]["enabled"])
         self.v_route.set(c["town"].get("learn_route", True))
         if c["town"].get("mode") == "expedition":
-            self.v_stage.set("遠征：" + c["town"].get("stage", rb.EXPEDITION_STAGES[0]))
+            st_ = c["town"].get("stage", rb.EXPEDITION_STAGES[0])
+            self.v_stage.set(("聖誕活動：" if st_ in rb.CHRISTMAS_STAGES else "遠征：") + st_)
         else:
             self.v_stage.set(self.STAGE_CHOICES[0])
         self.v_diff.set(self.DIFF_CHOICES.get(c["town"].get("difficulty", "keep"), self.DIFF_CHOICES["keep"]))
